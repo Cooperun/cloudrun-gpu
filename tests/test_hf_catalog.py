@@ -1,0 +1,108 @@
+"""Unit tests for HuggingFace GGUF catalog, live search, offline fallback, and tree parsing."""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from crgpu.hf_catalog import (
+    HuggingFaceCatalog,
+    ModelCategory,
+    estimate_vram_and_gpu,
+    extract_quant_label,
+    infer_category,
+)
+
+
+def _mock_client_factory(handler):
+    transport = httpx.MockTransport(handler)
+
+    def _factory(**kwargs):
+        kwargs.pop("proxy", None)
+        kwargs.pop("trust_env", None)
+        return httpx.Client(transport=transport, **kwargs)
+
+    return _factory
+
+
+def test_quant_extraction_and_vram_estimation():
+    assert extract_quant_label("Huihui-Qwen3.8-27B-abliterated-UD-Q6_K_XL.gguf") == "UD-Q6_K_XL"
+    assert extract_quant_label("Qwen3-14B-Q4_K_M.gguf") == "Q4_K_M"
+    assert extract_quant_label("mmproj-model-bf16.gguf") == "mmproj-BF16"
+
+    vram_l4, gpu_l4 = estimate_vram_and_gpu(12.0)
+    assert gpu_l4 == "l4-24g" and vram_l4 < 22.0
+
+    vram_48, gpu_48 = estimate_vram_and_gpu(24.8, extra_gb=0.93)
+    assert gpu_48 == "rtx6000-48g" and 22.0 < vram_48 <= 45.0
+
+    _, gpu_96 = estimate_vram_and_gpu(60.0)
+    assert gpu_96 == "rtx6000-96g"
+
+
+def test_category_inference():
+    assert infer_category("huihui-ai/Model-abliterated-GGUF", ["gguf"]) == ModelCategory.ABLITERATED
+    assert infer_category("unsloth/Qwen2.5-VL-32B-GGUF", ["gguf", "image-text-to-text"]) == ModelCategory.VISION
+    assert infer_category("bartowski/Qwen2.5-Coder-32B-GGUF", ["gguf"]) == ModelCategory.CODING
+    assert infer_category("unsloth/Qwen3-14B-GGUF", ["gguf"]) == ModelCategory.LIGHTWEIGHT
+
+
+def test_live_search_and_category_merge_and_offline_fallback():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/models":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "unsloth/Qwen3-32B-GGUF",
+                        "downloads": 500_000,
+                        "likes": 1200,
+                        "tags": ["gguf", "text-generation"],
+                    },
+                    {
+                        "id": "community/New-Hot-Coder-24B-GGUF",
+                        "downloads": 95_000,
+                        "likes": 450,
+                        "tags": ["gguf", "code"],
+                    },
+                ],
+            )
+        return httpx.Response(404)
+
+    cat = HuggingFaceCatalog(client_factory=_mock_client_factory(handler))
+    models, live = cat.list_by_category(ModelCategory.CODING, limit=6, live=True)
+    assert live is True
+    assert any(m.repo_id == "community/New-Hot-Coder-24B-GGUF" for m in models)
+
+    # Offline graceful fallback when network fails
+    def failing_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    offline_cat = HuggingFaceCatalog(client_factory=_mock_client_factory(failing_handler))
+    fallback_models, live2 = offline_cat.list_by_category(ModelCategory.LIGHTWEIGHT, limit=5, live=True)
+    assert live2 is False
+    assert len(fallback_models) >= 2
+    assert all(m.recommended_gpu == "l4-24g" for m in fallback_models)
+
+
+def test_inspect_repo_ggufs_separates_weights_mmproj_and_filters_splits():
+    tree_payload = [
+        {"path": "README.md", "size": 1000},
+        {"path": "model-Q4_K_M.gguf", "size": 16_000_000_000, "lfs": {"size": 16_000_000_000}},
+        {"path": "model-UD-Q6_K_XL.gguf", "size": 24_800_000_000, "lfs": {"size": 24_800_000_000}},
+        {"path": "model-Q8_0-00001-of-00002.gguf", "size": 15_000_000_000},
+        {"path": "mmproj-model-bf16.gguf", "size": 931_000_000, "lfs": {"size": 931_000_000}},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/tree/main"):
+            return httpx.Response(200, json=tree_payload)
+        return httpx.Response(404)
+
+    cat = HuggingFaceCatalog(client_factory=_mock_client_factory(handler))
+    weights, mmprojs = cat.inspect_repo_ggufs("demo/Repo-GGUF")
+    assert [w.quant_label for w in weights] == ["UD-Q6_K_XL", "Q4_K_M"]  # prioritized & split filtered
+    assert weights[0].recommended_gpu == "rtx6000-48g"
+    assert weights[1].recommended_gpu == "l4-24g"
+    assert len(mmprojs) == 1
+    assert mmprojs[0].path == "mmproj-model-bf16.gguf"

@@ -31,6 +31,7 @@ from crgpu.contracts import (
     RuntimeState,
     ServiceNotFoundError,
 )
+from crgpu.hf_catalog import CATEGORY_META, ModelCategory
 from crgpu.ui import (
     USD_TO_CNY,
     apply_sidecar_overhead,
@@ -40,6 +41,7 @@ from crgpu.ui import (
     render_adopt_result,
     render_budget_exceeded,
     render_build_result,
+    render_catalog_table,
     render_config_summary,
     render_deploy_plan,
     render_deploy_result,
@@ -53,10 +55,12 @@ from crgpu.ui import (
     safe_markup,
 )
 from crgpu.wizard import (
+    get_hf_catalog,
     get_prompt_driver,
     interactive_deploy_flow,
     is_interactive_tty,
     pick_gpu_with_budget,
+    pick_hf_model_from_catalog,
     pick_hourly_budget,
     pick_managed_service,
     run_main_menu,
@@ -383,7 +387,7 @@ def main(
 
 @app.command("menu")
 def menu_cmd() -> None:
-    """启动方向键选择式交互控制台（选模型 / 设小时预算 / 选卡型 / 一键拉起与休眠）。"""
+    """启动方向键选择式交互控制台（选模型 / 设小时预算 / 选卡型 / 勾选部署与批量休眠）。"""
     try:
         engine = get_engine()
         run_main_menu(
@@ -395,6 +399,116 @@ def menu_cmd() -> None:
         raise
     except Exception as exc:
         _fail_with_error(exc, json_output=False)
+
+
+@app.command("catalog")
+def catalog_cmd(
+    category: Annotated[
+        ModelCategory,
+        typer.Option(
+            "--category",
+            "-c",
+            help="模型分类：trending / general / coding / vision / abliterated / lightweight。",
+        ),
+    ] = ModelCategory.TRENDING,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="仅显示内置精选预设，不联网拉取 HuggingFace 热门榜。"),
+    ] = False,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="最多展示的模型条数。"),
+    ] = 10,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """按类型浏览热门开源 GGUF 模型（实时 HuggingFace 热门 + 精选预设）。"""
+    try:
+        _require_positive_int("--limit", limit)
+        engine = get_engine()
+        cfg = engine.load_config()
+        catalog = get_hf_catalog(cfg)
+        models, fetched_live = catalog.list_by_category(category, limit=limit, live=not offline)
+
+        if json_output:
+            _emit_json({"category": category.value, "fetched_live": fetched_live, "models": models})
+            return
+
+        label, _, _ = CATEGORY_META[category]
+        get_console().print(render_catalog_table(models, title=label, fetched_live=fetched_live))
+        if is_interactive_tty() and models:
+            driver = get_prompt_driver()
+            go = driver.confirm("要从这些模型里选一个直接进入 5 步引导式部署吗？", default=False)
+            if go:
+                picked = pick_hf_model_from_catalog(engine, driver, initial_category=category)
+                if picked is not None:
+                    interactive_deploy_flow(
+                        engine,
+                        driver,
+                        on_progress=_make_progress_printer(json_output=False),
+                        preselected_model=picked,
+                    )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+@app.command("search")
+def search_cmd(
+    query: Annotated[str, typer.Argument(help="HuggingFace GGUF 搜索关键词（如 qwen3 / deepseek / coder / vl）。")],
+    sort: Annotated[
+        str,
+        typer.Option("--sort", help="排序方式：trendingScore（热门趋势）/ downloads（月下载）/ likes（点赞）。"),
+    ] = "trendingScore",
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="最多返回的结果条数。"),
+    ] = 12,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """实时搜索 HuggingFace 开源 GGUF 模型并查看推荐卡型。"""
+    try:
+        if sort not in {"trendingScore", "downloads", "likes"}:
+            raise ValueError(f"无效的 --sort 值 '{sort}'，可选: trendingScore / downloads / likes。")
+        _require_positive_int("--limit", limit)
+        engine = get_engine()
+        cfg = engine.load_config()
+        catalog = get_hf_catalog(cfg)
+        models = catalog.search_models(query, sort=sort, limit=limit)
+
+        if json_output:
+            _emit_json({"query": query, "sort": sort, "models": models})
+            return
+
+        if not models:
+            get_console().print(f"[yellow]未在 HuggingFace 找到包含 '{safe_markup(query)}' 的 GGUF 模型。[/yellow]")
+            return
+
+        get_console().print(
+            render_catalog_table(models, title=f"HuggingFace 实时搜索: {query}", fetched_live=True)
+        )
+        if is_interactive_tty():
+            driver = get_prompt_driver()
+            go = driver.confirm("要从中选一个直接解析量化文件并进入部署引导吗？", default=False)
+            if go:
+                picked = pick_hf_model_from_catalog(engine, driver, initial_query=query)
+                if picked is not None:
+                    interactive_deploy_flow(
+                        engine,
+                        driver,
+                        on_progress=_make_progress_printer(json_output=False),
+                        preselected_model=picked,
+                    )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
 
 
 # ---------------------------------------------------------------------------

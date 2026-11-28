@@ -1,8 +1,12 @@
-"""Arrow-key interactive TUI wizard for `crgpu` (powered by questionary + rich).
+"""Arrow-key & checkbox interactive TUI wizard for `crgpu` (questionary + rich).
 
-Provides menu-driven GPU preset selection with live hourly budget filtering,
-model/image discovery, one-key wake/sleep/guard/test flows, and clean
-dependency injection (`PromptDriver`) for deterministic automated testing.
+Features:
+- Rich table previews paired with arrow-key `select` and Space-toggle `checkbox` pickers
+- 5-step guided new-model deployment wizard (Catalog/Search -> Quantization/VRAM ->
+  Budget/GPU card -> Checkbox options & Auth -> Confirm & Deploy)
+- Categorized open-source GGUF presets + live HuggingFace Hub trending & keyword search
+- Batch checkbox sleep for stopping multiple Cloud Run services at once
+- Injectable `PromptDriver` & `HuggingFaceCatalog` for deterministic testing
 """
 
 from __future__ import annotations
@@ -22,40 +26,48 @@ from rich.text import Text
 from crgpu.contracts import (
     AuthMode,
     BuildRequest,
-    CostEstimate,
     CrGpuEngineProtocol,
     CrGpuError,
     DeployRequest,
     GlobalConfig,
-    GpuPreset,
     HourlyBudgetPolicy,
     RunnerType,
     RuntimeState,
-    ServiceRecord,
+)
+from crgpu.hf_catalog import (
+    CATEGORY_META,
+    CatalogModel,
+    GgufFileInfo,
+    HuggingFaceCatalog,
+    ModelCategory,
+    estimate_vram_and_gpu,
+    format_count,
 )
 from crgpu.ui import (
     USD_TO_CNY,
     apply_sidecar_overhead,
     get_console,
-    mask_secret_ref,
     render_adopt_result,
     render_budget_exceeded,
     render_build_result,
+    render_catalog_table,
     render_config_summary,
     render_deploy_plan,
     render_deploy_result,
     render_error,
+    render_gguf_files_table,
     render_guard_ticks,
     render_presets_table,
     render_sleep_result,
     render_status_table,
+    render_step_banner,
     render_test_result,
     render_wake_result,
     safe_markup,
 )
 
 # ---------------------------------------------------------------------------
-# Styling & Curated Presets
+# Styling & Sentinels
 # ---------------------------------------------------------------------------
 
 WIZARD_STYLE = Style(
@@ -77,38 +89,19 @@ BUDGET_CHOICES: list[tuple[str, float]] = [
     ("$3.50/h (≈¥25.2/h) — 旗舰档（含 RTX Pro 6000 96GB，需配额 >= 80 GiB）", 3.5),
 ]
 
-CURATED_HF_MODELS: list[dict[str, str]] = [
-    {
-        "label": "Qwen3.8-27B-Abliterated (UD-Q6_K_XL · 24.8 GB + mmproj 多模态 · 推荐 48GB 显存)",
-        "name": "qwen38-27b-abliterated",
-        "hf_repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
-        "gguf_file": "Huihui-Qwen3.8-27B-abliterated-UD-Q6_K_XL.gguf",
-        "mmproj_file": "mmproj-model-bf16.gguf",
-        "tag": "q6k",
-        "recommended_gpu": "rtx6000-48g",
-    },
-    {
-        "label": "Qwen3.8-27B-Abliterated (UD-Q4_K_XL · ~16 GB · 24GB L4 可跑)",
-        "name": "qwen38-27b-q4",
-        "hf_repo": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
-        "gguf_file": "Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf",
-        "mmproj_file": "",
-        "tag": "q4k",
-        "recommended_gpu": "l4-24g",
-    },
-]
-
 _SENTINEL_CHANGE_BUDGET = "__CHANGE_BUDGET__"
 _SENTINEL_TOGGLE_ZONAL = "__TOGGLE_ZONAL__"
 _SENTINEL_CUSTOM = "__CUSTOM__"
-_SENTINEL_HF_BUILD = "__HF_BUILD__"
+_SENTINEL_HF_CATALOG = "__HF_CATALOG__"
+_SENTINEL_HF_SEARCH = "__HF_SEARCH__"
+_SENTINEL_HF_CUSTOM = "__HF_CUSTOM__"
 _SENTINEL_BACK = "__BACK__"
 _SENTINEL_EXIT = "__EXIT__"
 _SENTINEL_ALL = "__ALL__"
 
 
 # ---------------------------------------------------------------------------
-# Prompt Driver Abstraction (real questionary + injectable test double)
+# Prompt Driver & Catalog Dependency Injection
 # ---------------------------------------------------------------------------
 
 
@@ -117,16 +110,18 @@ class ChoiceOption:
     title: str
     value: Any
     disabled: str | None = None
+    checked: bool = False
 
 
 class PromptDriver(Protocol):
     def select(self, message: str, choices: list[ChoiceOption]) -> Any: ...
+    def checkbox(self, message: str, choices: list[ChoiceOption]) -> list[Any] | None: ...
     def text(self, message: str, *, default: str = "") -> str | None: ...
     def confirm(self, message: str, *, default: bool = False) -> bool | None: ...
 
 
 class QuestionaryDriver:
-    """Real terminal arrow-key driver backed by `questionary`."""
+    """Real terminal arrow-key & checkbox driver backed by `questionary`."""
 
     def select(self, message: str, choices: list[ChoiceOption]) -> Any:
         q_choices = [
@@ -139,7 +134,23 @@ class QuestionaryDriver:
                 choices=q_choices,
                 use_arrow_keys=True,
                 use_shortcuts=False,
-                instruction="（↑/↓ 方向键选择，Enter 确认，Ctrl+C 返回）",
+                instruction="（↑/↓ 选择，Enter 确认，Ctrl+C 返回）",
+                style=WIZARD_STYLE,
+            ).ask()
+        except KeyboardInterrupt:
+            return None
+
+    def checkbox(self, message: str, choices: list[ChoiceOption]) -> list[Any] | None:
+        q_choices = [
+            Choice(title=c.title, value=c.value, disabled=c.disabled, checked=c.checked)
+            for c in choices
+        ]
+        try:
+            return questionary.checkbox(
+                message,
+                choices=q_choices,
+                use_arrow_keys=True,
+                instruction="（↑/↓ 移动，空格 Space 勾选/取消，a 全选，Enter 确认）",
                 style=WIZARD_STYLE,
             ).ask()
         except KeyboardInterrupt:
@@ -167,6 +178,7 @@ class QuestionaryDriver:
 
 
 _PROMPT_DRIVER: PromptDriver | None = None
+_CATALOG_FACTORY: Callable[[GlobalConfig], HuggingFaceCatalog] | None = None
 
 
 def set_prompt_driver(driver: PromptDriver | None) -> None:
@@ -181,6 +193,18 @@ def get_prompt_driver() -> PromptDriver:
     return QuestionaryDriver()
 
 
+def set_catalog_factory(factory: Callable[[GlobalConfig], HuggingFaceCatalog] | None) -> None:
+    """Override the HuggingFace catalog client factory (used by tests)."""
+    global _CATALOG_FACTORY
+    _CATALOG_FACTORY = factory
+
+
+def get_hf_catalog(config: GlobalConfig) -> HuggingFaceCatalog:
+    if _CATALOG_FACTORY is not None:
+        return _CATALOG_FACTORY(config)
+    return HuggingFaceCatalog(proxy_url=config.proxy_url)
+
+
 def is_interactive_tty() -> bool:
     """Return True when running in a real interactive terminal or with an injected test driver."""
     if _PROMPT_DRIVER is not None:
@@ -192,7 +216,7 @@ def is_interactive_tty() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Reusable Pickers (Budget / GPU / Model / Service)
+# Helpers & Reusable Pickers
 # ---------------------------------------------------------------------------
 
 
@@ -237,7 +261,7 @@ def pick_hourly_budget(
     choices.append(ChoiceOption(title="✏️ 自定义小时账单上限 (USD/h)...", value=_SENTINEL_CUSTOM))
     choices.append(ChoiceOption(title="↩️ 返回", value=_SENTINEL_BACK))
 
-    picked = driver.select("请先设定小时账单硬上限 (USD/h)：", choices)
+    picked = driver.select("请设定小时账单硬上限 (USD/h)：", choices)
     if picked is None or picked == _SENTINEL_BACK:
         return None
     if picked == _SENTINEL_CUSTOM:
@@ -260,20 +284,20 @@ def pick_gpu_with_budget(
     zonal: bool = False,
     max_instances: int = 1,
     sidecar: bool = False,
+    required_vram_gb: float = 0.0,
+    recommended_gpu: str = "",
 ) -> tuple[str, float, bool] | None:
-    """Interactive arrow-key GPU card selector that greys out over-budget or over-quota cards.
-
-    Allows adjusting the hourly budget or toggling zonal redundancy inline until the user
-    picks a valid card or cancels.
-    Returns `(preset_id, resolved_max_hourly_usd, resolved_zonal)` or `None` if cancelled.
-    """
+    """Table-backed arrow-key GPU card selector with live hourly budget, quota & VRAM guidance."""
+    console = get_console()
     cfg = engine.load_config()
     cur_cap = max_hourly_usd
     cur_zonal = zonal
 
     while True:
         presets = engine.list_presets()
+        estimates: dict[str, Any] = {}
         choices: list[ChoiceOption] = []
+
         for preset in presets:
             est = engine.estimate_cost(
                 preset.id,
@@ -282,17 +306,22 @@ def pick_gpu_with_budget(
             )
             if sidecar:
                 est = apply_sidecar_overhead(est)
+            estimates[preset.id] = est
 
             hourly = est.max_total_usd_per_hour
             cny = hourly * USD_TO_CNY
             mem_needed = (preset.memory_gi + (0.5 if sidecar else 0.0)) * max_instances
             over_budget = hourly > cur_cap + 1e-9
             over_quota = mem_needed > cfg.regional_memory_quota_gi + 1e-9
+            tight_vram = required_vram_gb > 0 and required_vram_gb > preset.vram_gb
+
+            rec_badge = " ⭐推荐" if recommended_gpu and preset.id == recommended_gpu else ""
+            vram_badge = f" ⚠显存偏紧(需~{required_vram_gb:.0f}GB)" if tight_vram else ""
 
             title = (
                 f"{preset.id:<12} | {preset.label:<21} | "
                 f"{preset.cpu:>2} vCPU / {preset.memory_gi:>2} GiB | "
-                f"${hourly:.2f}/h (≈¥{cny:.1f}/h)"
+                f"${hourly:.2f}/h (≈¥{cny:.1f}/h){rec_badge}{vram_badge}"
             )
             if over_budget:
                 diff = hourly - cur_cap
@@ -320,6 +349,18 @@ def pick_gpu_with_budget(
                     )
                 )
 
+        # Show the Rich aligned comparison table right above the picker
+        console.print(
+            render_presets_table(
+                presets,
+                estimates,
+                max_hourly_usd=cur_cap,
+                zonal=cur_zonal,
+                max_instances=max_instances,
+                sidecar=sidecar,
+            )
+        )
+
         choices.append(
             ChoiceOption(
                 title=f"💰 调整小时账单上限（当前 ${cur_cap:.2f}/h）...",
@@ -327,18 +368,14 @@ def pick_gpu_with_budget(
             )
         )
         zonal_label = "关闭区域冗余（省 ~36%）" if cur_zonal else "开启 GPU 区域冗余（更高可用）"
-        choices.append(
-            ChoiceOption(
-                title=f"🔄 {zonal_label}",
-                value=_SENTINEL_TOGGLE_ZONAL,
-            )
-        )
+        choices.append(ChoiceOption(title=f"🔄 {zonal_label}", value=_SENTINEL_TOGGLE_ZONAL))
         choices.append(ChoiceOption(title="↩️ 返回取消", value=_SENTINEL_BACK))
 
-        mode_hint = "含 Sidecar (+1 vCPU/+512 MiB)" if sidecar else "原生容器"
+        mode_hint = "含 Sidecar" if sidecar else "原生容器"
         zonal_hint = "开启冗余" if cur_zonal else "非冗余省36%"
+        vram_hint = f" · 预估显存 ~{required_vram_gb:.1f}GB" if required_vram_gb > 0 else ""
         picked = driver.select(
-            f"选择 GPU 卡型 [预算 <= ${cur_cap:.2f}/h · {max_instances} 实例 · {zonal_hint} · {mode_hint}]：",
+            f"勾选 GPU 卡型 [预算 <= ${cur_cap:.2f}/h · {zonal_hint} · {mode_hint}{vram_hint}]：",
             choices,
         )
         if picked is None or picked == _SENTINEL_BACK:
@@ -354,11 +391,195 @@ def pick_gpu_with_budget(
         return str(picked), cur_cap, cur_zonal
 
 
+# ---------------------------------------------------------------------------
+# HuggingFace Categorized Browser, Live Search & Quantization Picker
+# ---------------------------------------------------------------------------
+
+
+def pick_hf_model_from_catalog(
+    engine: CrGpuEngineProtocol,
+    driver: PromptDriver,
+    *,
+    initial_category: ModelCategory | None = None,
+    initial_query: str = "",
+) -> CatalogModel | None:
+    """Browse categorized popular open-source GGUF models or live-search HuggingFace Hub."""
+    console = get_console()
+    cfg = engine.load_config()
+    catalog = get_hf_catalog(cfg)
+
+    while True:
+        models: list[CatalogModel] = []
+        fetched_live = False
+        table_title = "开源 GGUF 模型目录"
+
+        if initial_query:
+            query = initial_query
+            initial_query = ""
+            with console.status(f"[cyan]正在实时搜索 HuggingFace GGUF: {safe_markup(query)}...[/cyan]"):
+                try:
+                    models = catalog.search_models(query, limit=12)
+                    fetched_live = True
+                    table_title = f"HuggingFace 实时搜索: {query}"
+                except Exception as exc:
+                    console.print(render_error("HuggingFace 搜索失败", str(exc), hint="请检查网络或代理配置，可改选内置分类预设。"))
+                    models = []
+        elif initial_category is not None:
+            cat = initial_category
+            initial_category = None
+            label, _, _ = CATEGORY_META[cat]
+            with console.status(f"[cyan]正在拉取 {label}（实时热门 + 精选预设）...[/cyan]"):
+                models, fetched_live = catalog.list_by_category(cat, limit=10, live=True)
+            table_title = label
+        else:
+            cat_choices = [
+                ChoiceOption(title=f"{label:<26} — {guide}", value=cat)
+                for cat, (label, _, guide) in CATEGORY_META.items()
+            ]
+            cat_choices.append(
+                ChoiceOption(title="🔍 实时搜索 HuggingFace 任意关键词（如 qwen3 / deepseek / gemma）", value=_SENTINEL_HF_SEARCH)
+            )
+            cat_choices.append(
+                ChoiceOption(title="✏️ 手动输入精确 HuggingFace 仓库名 (owner/repo)...", value=_SENTINEL_HF_CUSTOM)
+            )
+            cat_choices.append(ChoiceOption(title="↩️ 返回", value=_SENTINEL_BACK))
+
+            picked_cat = driver.select("按模型类型浏览热门开源 GGUF，或实时搜索：", cat_choices)
+            if picked_cat is None or picked_cat == _SENTINEL_BACK:
+                return None
+            if picked_cat == _SENTINEL_HF_SEARCH:
+                q = (driver.text("输入 HuggingFace GGUF 搜索关键词（如 qwen3 / coder / vl / abliterated）：") or "").strip()
+                if not q:
+                    continue
+                initial_query = q
+                continue
+            if picked_cat == _SENTINEL_HF_CUSTOM:
+                repo = (driver.text("输入 HuggingFace 仓库 ID (owner/repo)：") or "").strip()
+                if not repo or "/" not in repo:
+                    console.print("[yellow]格式应为 owner/repo（如 unsloth/Qwen3-14B-GGUF）。[/yellow]")
+                    continue
+                return CatalogModel(
+                    repo_id=repo,
+                    title=repo.split("/", 1)[1],
+                    category=ModelCategory.GENERAL,
+                    description="用户自定义 HuggingFace GGUF 仓库",
+                )
+            initial_category = ModelCategory(picked_cat)
+            continue
+
+        if not models:
+            console.print("[yellow]未找到匹配的 GGUF 模型，换个关键词或分类试试。[/yellow]")
+            continue
+
+        console.print(render_catalog_table(models, title=table_title, fetched_live=fetched_live))
+
+        model_choices: list[ChoiceOption] = []
+        for idx, m in enumerate(models, start=1):
+            heat = f"↓{format_count(m.downloads)}" if m.downloads else "⭐精选"
+            model_choices.append(
+                ChoiceOption(
+                    title=f"#{idx:<2} {m.repo_id:<48} | {m.recommended_gpu:<11} | {heat}",
+                    value=m,
+                )
+            )
+        model_choices.append(ChoiceOption(title="🔍 换个关键词继续搜索...", value=_SENTINEL_HF_SEARCH))
+        model_choices.append(ChoiceOption(title="↩️ 返回分类列表", value=_SENTINEL_BACK))
+
+        picked = driver.select("从上方表格中选择要部署的开源模型：", model_choices)
+        if picked is None:
+            return None
+        if picked == _SENTINEL_BACK:
+            continue
+        if picked == _SENTINEL_HF_SEARCH:
+            q = (driver.text("输入搜索关键词：") or "").strip()
+            if q:
+                initial_query = q
+            continue
+        return picked
+
+
+def pick_gguf_quantization(
+    engine: CrGpuEngineProtocol,
+    driver: PromptDriver,
+    model: CatalogModel,
+) -> tuple[GgufFileInfo, GgufFileInfo | None] | None:
+    """Inspect real `.gguf` files in a HuggingFace repo, display a VRAM table, and let user pick one."""
+    console = get_console()
+    cfg = engine.load_config()
+    catalog = get_hf_catalog(cfg)
+
+    weights: list[GgufFileInfo] = []
+    mmprojs: list[GgufFileInfo] = []
+    with console.status(f"[cyan]正在解析仓库 {safe_markup(model.repo_id)} 的 GGUF 量化文件与精确体积...[/cyan]"):
+        try:
+            weights, mmprojs = catalog.inspect_repo_ggufs(model.repo_id)
+        except Exception as exc:
+            console.print(f"[yellow]⚠ 实时拉取文件列表失败（{safe_markup(str(exc))}），回退至预设/手动文件名。[/yellow]")
+
+    if not weights:
+        default_file = model.default_gguf or ""
+        raw_gguf = (driver.text("输入仓库内的 GGUF 文件名（如 model-Q6_K.gguf）：", default=default_file) or "").strip()
+        if not raw_gguf:
+            return None
+        est_vram, rec_gpu = estimate_vram_and_gpu(16.0 if model.recommended_gpu == "l4-24g" else 24.0)
+        fallback = GgufFileInfo(
+            path=raw_gguf,
+            size_bytes=0,
+            size_gb=0.0,
+            quant_label="GGUF",
+            is_mmproj=False,
+            is_split=False,
+            estimated_vram_gb=est_vram,
+            recommended_gpu=model.recommended_gpu or rec_gpu,
+            storage_usd_per_month=0.0,
+        )
+        fallback_mm = (
+            GgufFileInfo(
+                path=model.default_mmproj,
+                size_bytes=0,
+                size_gb=0.9,
+                quant_label="mmproj",
+                is_mmproj=True,
+                is_split=False,
+                estimated_vram_gb=1.2,
+                recommended_gpu="l4-24g",
+                storage_usd_per_month=0.09,
+            )
+            if model.default_mmproj
+            else None
+        )
+        return fallback, fallback_mm
+
+    shown = weights[:12]
+    console.print(render_gguf_files_table(model.repo_id, weights, mmprojs, limit=12))
+
+    q_choices: list[ChoiceOption] = []
+    for idx, f in enumerate(shown, start=1):
+        rec_mark = " ⭐" if model.default_gguf and f.path == model.default_gguf else ""
+        q_choices.append(
+            ChoiceOption(
+                title=(
+                    f"#{idx:<2} {f.quant_label:<12} | {f.size_gb:>6.2f} GB | "
+                    f"预估显存 ~{f.estimated_vram_gb:>4.1f} GB | 推荐 {f.recommended_gpu:<11} | "
+                    f"AR ~${f.storage_usd_per_month:.2f}/月{rec_mark}"
+                ),
+                value=f,
+            )
+        )
+    q_choices.append(ChoiceOption(title="↩️ 返回重新选模型", value=_SENTINEL_BACK))
+
+    picked = driver.select("从上方表格中选择要打包的量化精度档位：", q_choices)
+    if picked is None or picked == _SENTINEL_BACK:
+        return None
+    best_mmproj = mmprojs[0] if mmprojs else None
+    return picked, best_mmproj
+
+
 def pick_model_source(
     engine: CrGpuEngineProtocol,
     driver: PromptDriver,
 ) -> dict[str, Any] | None:
-    """Arrow-key selector for existing AR/managed images, custom image URI, or HF build."""
+    """Step 1 source selector with table preview of discovered local/AR images + HF catalog/search."""
     console = get_console()
     discovered: list[dict[str, Any]] = []
     list_fn = getattr(engine, "list_available_images", None)
@@ -369,39 +590,64 @@ def pick_model_source(
             except Exception:
                 discovered = []
 
+    if discovered:
+        tbl = Table(title="已有可秒启 Zstd 镜像（无需重打，约 30 秒拉起）", header_style="bold cyan")
+        tbl.add_column("#", justify="right", style="dim")
+        tbl.add_column("来源", no_wrap=True)
+        tbl.add_column("镜像短名", style="bold")
+        tbl.add_column("体积", justify="right", no_wrap=True)
+        tbl.add_column("AR 月存储", justify="right", no_wrap=True)
+        for i, item in enumerate(discovered, start=1):
+            gb = float(item.get("size_gb") or 0.0)
+            mo = max(0.0, gb - 0.5) * 0.10 if gb > 0 else 0.0
+            tbl.add_row(
+                str(i),
+                "已纳管" if item.get("source") == "managed" else "AR 仓库",
+                safe_markup(str(item.get("short_name", item["image"]))),
+                f"{gb:.2f} GB" if gb > 0 else "-",
+                f"${mo:.2f}/月" if gb > 0 else "-",
+            )
+        console.print(tbl)
+
     choices: list[ChoiceOption] = []
     for item in discovered:
         size_gb = float(item.get("size_gb") or 0.0)
         monthly = max(0.0, size_gb - 0.5) * 0.10 if size_gb > 0 else 0.0
-        size_note = f"{size_gb:.1f} GB · ~${monthly:.2f}/月" if size_gb > 0 else "体积待查询"
-        tag = "已有纳管" if item.get("source") == "managed" else "AR 镜像"
+        size_note = f"{size_gb:.1f} GB · ~${monthly:.2f}/月" if size_gb > 0 else "体积待查"
+        tag = "已纳管" if item.get("source") == "managed" else "AR镜像"
         choices.append(
             ChoiceOption(
-                title=f"📦 [{tag}] {item.get('short_name', item['image'])}  ({size_note}) — 约 30s 拉起",
+                title=f"📦 [{tag}] {item.get('short_name', item['image'])}  ({size_note}) — 30秒秒启",
                 value={"mode": "image", **item},
             )
         )
 
     choices.append(
         ChoiceOption(
-            title="🐳 手动输入容器镜像地址（Artifact Registry / ghcr.io / docker.io）",
-            value={"mode": _SENTINEL_CUSTOM},
+            title="🔥 浏览热门开源 GGUF 模型（按推理/代码/多模态/去审查/轻量分类，实时拉取）",
+            value={"mode": _SENTINEL_HF_CATALOG},
         )
     )
     choices.append(
         ChoiceOption(
-            title="🤗 从 HuggingFace GGUF 现打 Zstd 镜像并部署（支持预设模板）",
-            value={"mode": _SENTINEL_HF_BUILD},
+            title="🔍 实时搜索 HuggingFace 开源 GGUF 模型（输入任意关键词）",
+            value={"mode": _SENTINEL_HF_SEARCH},
+        )
+    )
+    choices.append(
+        ChoiceOption(
+            title="🐳 手动输入已有容器镜像地址（Artifact Registry / ghcr.io / docker.io）",
+            value={"mode": _SENTINEL_CUSTOM},
         )
     )
     choices.append(ChoiceOption(title="↩️ 返回", value=_SENTINEL_BACK))
 
-    picked = driver.select("选择要部署的模型 / 容器镜像来源：", choices)
+    picked = driver.select("选择模型来源（新部署推荐按类型浏览或直接搜索 HuggingFace）：", choices)
     if picked is None or picked == _SENTINEL_BACK:
         return None
 
     mode = picked.get("mode")
-    if mode == "image":
+    if mode in {"image", _SENTINEL_HF_CATALOG, _SENTINEL_HF_SEARCH}:
         return picked
     if mode == _SENTINEL_CUSTOM:
         uri = driver.text("输入容器镜像地址（如 my-model:q6k 或 ghcr.io/...）：")
@@ -410,8 +656,6 @@ def pick_model_source(
         uri = uri.strip()
         short = uri.rsplit("/", 1)[-1]
         return {"mode": "image", "image": uri, "short_name": short, "size_gb": 0.0}
-    if mode == _SENTINEL_HF_BUILD:
-        return {"mode": "hf_build"}
     return None
 
 
@@ -422,7 +666,7 @@ def pick_managed_service(
     prompt_title: str = "选择要操作的托管模型：",
     allow_all: bool = False,
 ) -> str | None:
-    """Arrow-key selector for locally managed services. Returns service name, `_SENTINEL_ALL`, or `None`."""
+    """Table-backed arrow-key selector for locally managed services."""
     services = engine.list_services()
     if not services:
         get_console().print("[yellow]当前没有已纳管的服务。请先执行「部署新模型」或「纳管已有服务」。[/yellow]")
@@ -470,8 +714,372 @@ def pick_managed_service(
     return str(picked)
 
 
+def pick_managed_services_checkbox(
+    engine: CrGpuEngineProtocol,
+    driver: PromptDriver,
+    *,
+    prompt_title: str = "用空格勾选要批量休眠停费的模型：",
+) -> list[str] | None:
+    """Table-backed Space-toggle checkbox selector for batch operations (e.g. batch sleep)."""
+    console = get_console()
+    statuses = engine.status(refresh_live=False)
+    if not statuses:
+        console.print("[yellow]当前没有已纳管的服务。[/yellow]")
+        return None
+
+    console.print(render_status_table(statuses))
+    choices: list[ChoiceOption] = []
+    for st in statuses:
+        rec = st.record
+        is_sleeping = st.live_state == RuntimeState.SLEEPING
+        choices.append(
+            ChoiceOption(
+                title=(
+                    f"{rec.name:<24} | {rec.preset_id:<11} | "
+                    f"${st.cost.max_total_usd_per_hour:.2f}/h | {st.live_state.value.upper()}"
+                ),
+                value=rec.name,
+                disabled="已休眠 ($0/秒)" if is_sleeping else None,
+                checked=(not is_sleeping),
+            )
+        )
+    if all(c.disabled for c in choices):
+        console.print("[green]所有托管服务均已处于休眠状态（$0/秒），无需操作。[/green]")
+        return []
+    return driver.checkbox(prompt_title, choices)
+
+
 # ---------------------------------------------------------------------------
-# Interactive Flows
+# 5-Step Guided New-Model Deployment Wizard
+# ---------------------------------------------------------------------------
+
+
+def interactive_deploy_flow(
+    engine: CrGpuEngineProtocol,
+    driver: PromptDriver,
+    *,
+    on_progress: Callable[[str], None] | None = None,
+    preselected_model: CatalogModel | None = None,
+) -> None:
+    """5-step guided deploy wizard with tables, checkbox options, VRAM & hourly budget guardrails."""
+    console = get_console()
+    cfg = engine.load_config()
+
+    # ------------------------------------------------------------------
+    # Step 1/5: Choose Model or Existing Image
+    # ------------------------------------------------------------------
+    console.print(
+        render_step_banner(
+            1,
+            5,
+            "选择开源模型或已有镜像",
+            "已有 AR Zstd 镜像可 30 秒秒启；新开源模型可按分类浏览热门或实时搜索 HuggingFace。",
+        )
+    )
+    hf_model: CatalogModel | None = preselected_model
+    selected_gguf: GgufFileInfo | None = None
+    detected_mmproj: GgufFileInfo | None = None
+    image_uri = ""
+    default_name = ""
+    required_vram_gb = 0.0
+    recommended_gpu = ""
+
+    if hf_model is None:
+        source = pick_model_source(engine, driver)
+        if source is None:
+            return
+        mode = source.get("mode")
+        if mode == _SENTINEL_HF_CATALOG:
+            hf_model = pick_hf_model_from_catalog(engine, driver)
+            if hf_model is None:
+                return
+        elif mode == _SENTINEL_HF_SEARCH:
+            q = (driver.text("输入 HuggingFace GGUF 搜索关键词（如 qwen3 / deepseek / coder / vl）：") or "").strip()
+            if not q:
+                return
+            hf_model = pick_hf_model_from_catalog(engine, driver, initial_query=q)
+            if hf_model is None:
+                return
+        else:
+            image_uri = str(source["image"])
+            size_gb = float(source.get("size_gb") or 0.0)
+            if size_gb > 0:
+                required_vram_gb, recommended_gpu = estimate_vram_and_gpu(size_gb)
+            default_name = str(
+                source.get("service_name")
+                or _sanitize_service_name(str(source.get("short_name", image_uri)).split(":")[0])
+            )
+
+    # ------------------------------------------------------------------
+    # Step 2/5: Inspect & Select GGUF Quantization (for HuggingFace repos)
+    # ------------------------------------------------------------------
+    if hf_model is not None:
+        console.print(
+            render_step_banner(
+                2,
+                5,
+                f"选择量化精度与显存匹配 ({hf_model.repo_id})",
+                "实时解析仓库内每个 GGUF 的精确体积、预估显存占用与推荐 GPU 卡型；Q4 省钱、Q6 兼顾高精度。",
+            )
+        )
+        q_pick = pick_gguf_quantization(engine, driver, hf_model)
+        if q_pick is None:
+            return
+        selected_gguf, detected_mmproj = q_pick
+        extra_mm = detected_mmproj.size_gb if detected_mmproj else 0.0
+        required_vram_gb, recommended_gpu = estimate_vram_and_gpu(selected_gguf.size_gb, extra_gb=extra_mm)
+        if selected_gguf.size_gb == 0 and hf_model.recommended_gpu:
+            recommended_gpu = hf_model.recommended_gpu
+        default_name = _sanitize_service_name(
+            hf_model.repo_id.split("/", 1)[1].removesuffix("-GGUF").removesuffix("-gguf")
+        )
+    else:
+        console.print(
+            render_step_banner(
+                2,
+                5,
+                "已选定现成容器镜像（跳过 GGUF 构建）",
+                f"目标镜像：{image_uri}",
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Step 3/5: Runner, Auth & Budget-First GPU Selection
+    # ------------------------------------------------------------------
+    console.print(
+        render_step_banner(
+            3,
+            5,
+            "设定小时账单硬上限并选择 GPU 卡型",
+            "先定预算，超预算或超区域内存配额的卡型会自动灰掉禁选，同时标出显存推荐档位。",
+        )
+    )
+    if hf_model is not None:
+        runner = RunnerType.LLAMA_CPP
+    else:
+        runner_pick = driver.select(
+            "选择推理引擎（Runner）：",
+            [
+                ChoiceOption(title="llama.cpp (GGUF · Zstd 流式冷启 + 原生 LLAMA_API_KEY，推荐)", value=RunnerType.LLAMA_CPP),
+                ChoiceOption(title="vLLM (OpenAI 兼容 · 原生 VLLM_API_KEY)", value=RunnerType.VLLM),
+                ChoiceOption(title="SGLang (OpenAI 兼容 · 原生 SGLANG_API_KEY)", value=RunnerType.SGLANG),
+                ChoiceOption(title="Ollama (自动挂载 Sidecar Bearer 代理)", value=RunnerType.OLLAMA),
+                ChoiceOption(title="Custom 自定义容器镜像", value=RunnerType.CUSTOM),
+            ],
+        )
+        if runner_pick is None:
+            return
+        runner = RunnerType(runner_pick)
+
+    auth_pick = driver.select(
+        "选择服务鉴权方式：",
+        [
+            ChoiceOption(title="🔐 Bearer API Key（默认，自动生成强随机 Key 写入 macOS Keychain）", value=AuthMode.BEARER),
+            ChoiceOption(title="🛡️ Auth Sidecar 代理（双容器 +1 vCPU/+512 MiB，适用无原生 Key 镜像）", value=AuthMode.SIDECAR),
+            ChoiceOption(title="☁️ GCP Cloud Run IAM 边缘鉴权（零公网匿名访问）", value=AuthMode.IAM),
+        ],
+    )
+    if auth_pick is None:
+        return
+    auth_mode = AuthMode(auth_pick)
+    auth_upgraded = False
+    if auth_mode == AuthMode.BEARER and runner in (RunnerType.OLLAMA, RunnerType.CUSTOM):
+        auth_mode = AuthMode.SIDECAR
+        auth_upgraded = True
+    is_sidecar = auth_mode == AuthMode.SIDECAR
+
+    cap = pick_hourly_budget(driver, default_cap=cfg.default_max_hourly_usd)
+    if cap is None:
+        return
+
+    gpu_pick = pick_gpu_with_budget(
+        engine,
+        driver,
+        max_hourly_usd=cap,
+        zonal=False,
+        max_instances=1,
+        sidecar=is_sidecar,
+        required_vram_gb=required_vram_gb,
+        recommended_gpu=recommended_gpu,
+    )
+    if gpu_pick is None:
+        return
+    preset_id, resolved_cap, zonal = gpu_pick
+
+    # ------------------------------------------------------------------
+    # Step 4/5: Checkbox Feature Toggles + Service Name / Reasoning / Auto-Sleep
+    # ------------------------------------------------------------------
+    console.print(
+        render_step_banner(
+            4,
+            5,
+            "勾选部署功能项与自动休眠策略",
+            "用方向键移动、空格 Space 勾选/取消，一键完成多模态、网关同步与防忘关机配置。",
+        )
+    )
+    feature_choices: list[ChoiceOption] = []
+    if detected_mmproj is not None:
+        mm_mb = detected_mmproj.size_gb * 1000
+        feature_choices.append(
+            ChoiceOption(
+                title=f"👁️ 打包多模态视觉编码器 ({detected_mmproj.path} · {mm_mb:.0f} MB)",
+                value="bundle_mmproj",
+                checked=True,
+            )
+        )
+    if auth_mode != AuthMode.IAM:
+        feature_choices.append(
+            ChoiceOption(
+                title="🔗 部署后自动注册到 local-new-api 渠道并同步 resman 台账",
+                value="register_newapi",
+                checked=True,
+            )
+        )
+    if hf_model is not None:
+        feature_choices.append(
+            ChoiceOption(
+                title="🧹 构建完成后自动清理 GCS 暂存权重（避免双份存储费）",
+                value="cleanup_gcs",
+                checked=True,
+            )
+        )
+    feature_choices.append(
+        ChoiceOption(
+            title="🛡️ 开启 GPU 区域冗余（+36% 单价，更高可用性）",
+            value="zonal",
+            checked=zonal,
+        )
+    )
+
+    checked_features = driver.checkbox("勾选本次部署启用的功能项：", feature_choices)
+    if checked_features is None:
+        return
+    selected_flags = set(checked_features)
+    bundle_mmproj = "bundle_mmproj" in selected_flags and detected_mmproj is not None
+    register_newapi = "register_newapi" in selected_flags and auth_mode != AuthMode.IAM
+    cleanup_gcs = "cleanup_gcs" in selected_flags
+    zonal = "zonal" in selected_flags
+
+    name = (driver.text("Cloud Run 服务名（小写字母、数字、连字符）：", default=default_name) or "").strip()
+    if not name:
+        return
+
+    reasoning_effort = ""
+    if runner == RunnerType.LLAMA_CPP:
+        re_pick = driver.select(
+            "推理思考强度（Reasoning Effort）：",
+            [
+                ChoiceOption(title="⚡ none（关闭思考，1.5~2s 直出，最省 token）", value="none"),
+                ChoiceOption(title="🧠 low（轻量思考，日常推荐）", value="low"),
+                ChoiceOption(title="🔬 medium（中等深度思考）", value="medium"),
+                ChoiceOption(title="📌 保持模型内置默认（如 Qwen3.8 默认 xhigh）", value=""),
+            ],
+        )
+        if re_pick is None:
+            return
+        reasoning_effort = str(re_pick)
+
+    sleep_pick = driver.select(
+        "自动休眠保护时长（由 `crgpu guard` 强制执行，防忘关机）：",
+        [
+            ChoiceOption(title="⏱️ 30 分钟后自动休眠（默认）", value=30),
+            ChoiceOption(title="⏱️ 15 分钟后自动休眠（极省模式）", value=15),
+            ChoiceOption(title="⏱️ 60 分钟后自动休眠", value=60),
+            ChoiceOption(title="💰 仅按小时账单上限触发（不限时长）", value=0),
+        ],
+    )
+    if sleep_pick is None:
+        return
+    auto_sleep = int(sleep_pick)
+
+    # ------------------------------------------------------------------
+    # Step 5/5: Budget Validation, Summary Table & Execute
+    # ------------------------------------------------------------------
+    console.print(
+        render_step_banner(
+            5,
+            5,
+            "核对配置与小时账单并执行",
+            "先检查是否需要 Cloud Build 构建 Zstd 镜像，再校验小时预算硬限后执行。",
+        )
+    )
+    budget = HourlyBudgetPolicy(
+        max_hourly_usd=resolved_cap,
+        auto_sleep_minutes=auto_sleep,
+        idle_sleep_minutes=10,
+        enforce_single_instance=True,
+        disable_zonal_redundancy=not zonal,
+    )
+    estimate = engine.validate_hourly_budget(preset_id, budget, max_instances=1)
+    display_estimate = apply_sidecar_overhead(estimate) if is_sidecar else estimate
+    preset = engine.get_preset(preset_id)
+
+    build_req: BuildRequest | None = None
+    mmproj_container_path = ""
+    if hf_model is not None and selected_gguf is not None:
+        tag = _sanitize_service_name(selected_gguf.quant_label)
+        mm_file = detected_mmproj.path if (bundle_mmproj and detected_mmproj) else None
+        build_req = BuildRequest(
+            name=name,
+            hf_repo=hf_model.repo_id,
+            gguf_file=selected_gguf.path,
+            mmproj_file=mm_file,
+            tag=tag,
+            cleanup_gcs=cleanup_gcs,
+            dry_run=False,
+        )
+        image_uri = f"{cfg.region}-docker.pkg.dev/{cfg.project_id}/{cfg.ar_repo}/{name}:{tag}"
+        mmproj_container_path = "/models/mmproj.gguf" if mm_file else ""
+
+    req = DeployRequest(
+        name=name,
+        image=image_uri,
+        preset_id=preset_id,
+        budget=budget,
+        runner=runner,
+        auth_mode=auth_mode,
+        model_alias=name,
+        model_path="/models/model.gguf" if build_req else "",
+        mmproj_path=mmproj_container_path,
+        reasoning_effort=reasoning_effort,
+        max_instances=1,
+        register_new_api=register_newapi,
+        sync_resman=register_newapi,
+        dry_run=False,
+    )
+
+    console.print(render_deploy_plan(req, display_estimate, preset, auth_upgraded_from_bearer=auth_upgraded))
+
+    confirm_label = "构建 Zstd 镜像并部署到 Cloud Run" if build_req else "立即部署到 Cloud Run"
+    confirm_action = driver.select(
+        "确认以上配置与小时账单上限：",
+        [
+            ChoiceOption(title="👁️ 先预览脱敏 YAML (Dry-Run，0 费用)", value="dry_run"),
+            ChoiceOption(title=f"🚀 确认无误，{confirm_label}", value="deploy"),
+            ChoiceOption(title="❌ 取消", value=_SENTINEL_BACK),
+        ],
+    )
+    if confirm_action is None or confirm_action == _SENTINEL_BACK:
+        console.print("[yellow]已取消部署。[/yellow]")
+        return
+
+    is_dry = confirm_action == "dry_run"
+    if build_req is not None:
+        build_req.dry_run = is_dry
+        b_res = engine.build_image(build_req, on_progress=on_progress)
+        console.print(render_build_result(b_res))
+        if b_res.status not in {"SUCCESS", "DRY_RUN"}:
+            console.print(render_error("Zstd 镜像构建失败", f"构建状态: {b_res.status}，已中止后续 Cloud Run 部署。"))
+            return
+        req.image = b_res.image_uri
+
+    req.dry_run = is_dry
+    result = engine.deploy(req, on_progress=on_progress)
+    console.print(render_deploy_result(result))
+
+
+# ---------------------------------------------------------------------------
+# Supporting Flows & Root Interactive Console
 # ---------------------------------------------------------------------------
 
 
@@ -502,7 +1110,7 @@ def _render_dashboard_banner(engine: CrGpuEngineProtocol) -> None:
         Panel(
             grid,
             title="[bold cyan]crgpu · Cloud Run GPU 交互控制台[/bold cyan]",
-            subtitle="[dim]↑/↓ 方向键选择 · 全程零明文密钥[/dim]",
+            subtitle="[dim]↑/↓ 方向键选择 · 空格勾选多选 · 全程零明文密钥[/dim]",
             border_style="cyan",
             expand=False,
         )
@@ -545,39 +1153,30 @@ def interactive_build_flow(
     *,
     on_progress: Callable[[str], None] | None = None,
 ) -> tuple[str, str, str] | None:
-    """Interactive HF GGUF -> Zstd OCI build wizard. Returns `(name, image_uri, mmproj_path)` if built."""
+    """Interactive HF GGUF -> Zstd OCI build wizard backed by live catalog & quantization table."""
     console = get_console()
-    choices = [
-        ChoiceOption(title=f"⭐ {m['label']}", value=m)
-        for m in CURATED_HF_MODELS
-    ]
-    choices.append(ChoiceOption(title="✏️ 自定义 HuggingFace 仓库与 GGUF 文件名...", value=_SENTINEL_CUSTOM))
-    choices.append(ChoiceOption(title="↩️ 返回", value=_SENTINEL_BACK))
-
-    picked = driver.select("选择要构建 Zstd 镜像的 HuggingFace 模型：", choices)
-    if picked is None or picked == _SENTINEL_BACK:
+    model = pick_hf_model_from_catalog(engine, driver)
+    if model is None:
         return None
+    q_pick = pick_gguf_quantization(engine, driver, model)
+    if q_pick is None:
+        return None
+    gguf, mmproj = q_pick
 
-    if picked == _SENTINEL_CUSTOM:
-        hf_repo = (driver.text("HuggingFace 仓库（owner/repo，如 huihui-ai/xxx-GGUF）：") or "").strip()
-        if not hf_repo:
-            return None
-        gguf_file = (driver.text("GGUF 权重文件名（如 model-Q6_K.gguf）：") or "").strip()
-        if not gguf_file:
-            return None
-        mmproj_file = (driver.text("可选 mmproj 多模态文件名（无则直接回车跳过）：") or "").strip()
-        default_name = _sanitize_service_name(hf_repo.split("/")[-1].removesuffix("-GGUF").removesuffix("-gguf"))
-        name = (driver.text("镜像/产物短名（小写字母数字连字符）：", default=default_name) or "").strip()
-        tag = (driver.text("镜像 Tag：", default="latest") or "latest").strip()
-    else:
-        hf_repo = picked["hf_repo"]
-        gguf_file = picked["gguf_file"]
-        mmproj_file = picked["mmproj_file"]
-        name = (driver.text("镜像/产物短名：", default=picked["name"]) or picked["name"]).strip()
-        tag = (driver.text("镜像 Tag：", default=picked["tag"]) or picked["tag"]).strip()
+    default_name = _sanitize_service_name(
+        model.repo_id.split("/", 1)[1].removesuffix("-GGUF").removesuffix("-gguf")
+    )
+    name = (driver.text("镜像/产物短名（小写字母数字连字符）：", default=default_name) or default_name).strip()
+    tag = (driver.text("镜像 Tag：", default=_sanitize_service_name(gguf.quant_label)) or "latest").strip()
+
+    mm_file: str | None = None
+    if mmproj is not None:
+        use_mm = driver.confirm(f"同时打包多模态视觉文件 {mmproj.path} ({mmproj.size_gb * 1000:.0f} MB)？", default=True)
+        if use_mm:
+            mm_file = mmproj.path
 
     action = driver.select(
-        f"确认构建 {name}:{tag} ({hf_repo} / {gguf_file})：",
+        f"确认构建 {name}:{tag} ({model.repo_id} / {gguf.path})：",
         [
             ChoiceOption(title="👁️ 先预览 Cloud Build Zstd YAML (Dry-Run)", value="dry_run"),
             ChoiceOption(title="🚀 正式提交云端 Cloud Build 构建（E2_HIGHCPU_8 · ~$0.0156/分）", value="build"),
@@ -589,171 +1188,17 @@ def interactive_build_flow(
 
     req = BuildRequest(
         name=name,
-        hf_repo=hf_repo,
-        gguf_file=gguf_file,
-        mmproj_file=mmproj_file or None,
+        hf_repo=model.repo_id,
+        gguf_file=gguf.path,
+        mmproj_file=mm_file,
         tag=tag,
         dry_run=(action == "dry_run"),
     )
     res = engine.build_image(req, on_progress=on_progress)
     console.print(render_build_result(res))
     if res.status == "SUCCESS":
-        return name, res.image_uri, ("/models/mmproj.gguf" if mmproj_file else "")
+        return name, res.image_uri, ("/models/mmproj.gguf" if mm_file else "")
     return None
-
-
-def interactive_deploy_flow(
-    engine: CrGpuEngineProtocol,
-    driver: PromptDriver,
-    *,
-    on_progress: Callable[[str], None] | None = None,
-) -> None:
-    """Full step-by-step arrow-key deploy wizard: Model -> Budget -> GPU -> Auth -> Confirm -> Deploy."""
-    console = get_console()
-    cfg = engine.load_config()
-
-    source = pick_model_source(engine, driver)
-    if source is None:
-        return
-
-    default_name = ""
-    default_mmproj = ""
-    if source.get("mode") == "hf_build":
-        built = interactive_build_flow(engine, driver, on_progress=on_progress)
-        if built is None:
-            return
-        default_name, image_uri, default_mmproj = built
-    else:
-        image_uri = str(source["image"])
-        default_name = str(
-            source.get("service_name")
-            or _sanitize_service_name(str(source.get("short_name", image_uri)).split(":")[0])
-        )
-
-    # Step 2: Runner & Auth selection
-    runner_pick = driver.select(
-        "选择推理引擎（Runner）：",
-        [
-            ChoiceOption(title="llama.cpp (GGUF · 支持 Zstd 流式冷启与原生 LLAMA_API_KEY，推荐)", value=RunnerType.LLAMA_CPP),
-            ChoiceOption(title="vLLM (OpenAI 兼容 · 原生 VLLM_API_KEY)", value=RunnerType.VLLM),
-            ChoiceOption(title="SGLang (OpenAI 兼容 · 原生 SGLANG_API_KEY)", value=RunnerType.SGLANG),
-            ChoiceOption(title="Ollama (自动挂载 Sidecar Bearer 鉴权代理)", value=RunnerType.OLLAMA),
-            ChoiceOption(title="Custom 自定义容器镜像", value=RunnerType.CUSTOM),
-        ],
-    )
-    if runner_pick is None:
-        return
-    runner = RunnerType(runner_pick)
-
-    auth_choices = [
-        ChoiceOption(title="🔐 Bearer API Key（默认，自动生成强密钥写入 macOS Keychain）", value=AuthMode.BEARER),
-        ChoiceOption(title="🛡️ Auth Sidecar 代理（双容器，+1 vCPU/+512 MiB，适用无原生 Key 镜像）", value=AuthMode.SIDECAR),
-        ChoiceOption(title="☁️ GCP Cloud Run IAM 边缘鉴权（零公网匿名访问）", value=AuthMode.IAM),
-    ]
-    auth_pick = driver.select("选择鉴权方式：", auth_choices)
-    if auth_pick is None:
-        return
-    auth_mode = AuthMode(auth_pick)
-    auth_upgraded = False
-    if auth_mode == AuthMode.BEARER and runner in (RunnerType.OLLAMA, RunnerType.CUSTOM):
-        auth_mode = AuthMode.SIDECAR
-        auth_upgraded = True
-    is_sidecar = auth_mode == AuthMode.SIDECAR
-
-    # Step 3: Budget first -> GPU card selection with live budget filtering
-    cap = pick_hourly_budget(driver, default_cap=cfg.default_max_hourly_usd)
-    if cap is None:
-        return
-
-    gpu_pick = pick_gpu_with_budget(
-        engine,
-        driver,
-        max_hourly_usd=cap,
-        zonal=False,
-        max_instances=1,
-        sidecar=is_sidecar,
-    )
-    if gpu_pick is None:
-        return
-    preset_id, resolved_cap, zonal = gpu_pick
-
-    # Step 4: Service name, optional reasoning effort & auto-sleep
-    name = (driver.text("Cloud Run 服务名（小写字母、数字、连字符）：", default=default_name) or "").strip()
-    if not name:
-        return
-
-    reasoning_effort = ""
-    if runner == RunnerType.LLAMA_CPP:
-        re_pick = driver.select(
-            "推理思考强度（Reasoning Effort）：",
-            [
-                ChoiceOption(title="⚡ none（关闭思考，1.5~2s 直出，省 token）", value="none"),
-                ChoiceOption(title="🧠 low（轻量思考，日常推荐）", value="low"),
-                ChoiceOption(title="🔬 medium（中等深度思考）", value="medium"),
-                ChoiceOption(title="📌 保持模型内置默认（如 Qwen3.8 默认 xhigh）", value=""),
-            ],
-        )
-        if re_pick is None:
-            return
-        reasoning_effort = str(re_pick)
-
-    sleep_pick = driver.select(
-        "自动休眠时长（由 `crgpu guard` 强制执行，防止忘记关机）：",
-        [
-            ChoiceOption(title="⏱️ 30 分钟后自动休眠（默认）", value=30),
-            ChoiceOption(title="⏱️ 15 分钟后自动休眠（极省模式）", value=15),
-            ChoiceOption(title="⏱️ 60 分钟后自动休眠", value=60),
-            ChoiceOption(title="💰 仅按小时账单上限触发（不限时长）", value=0),
-        ],
-    )
-    if sleep_pick is None:
-        return
-    auto_sleep = int(sleep_pick)
-
-    budget = HourlyBudgetPolicy(
-        max_hourly_usd=resolved_cap,
-        auto_sleep_minutes=auto_sleep,
-        idle_sleep_minutes=10,
-        enforce_single_instance=True,
-        disable_zonal_redundancy=not zonal,
-    )
-    estimate = engine.validate_hourly_budget(preset_id, budget, max_instances=1)
-    display_estimate = apply_sidecar_overhead(estimate) if is_sidecar else estimate
-    preset = engine.get_preset(preset_id)
-
-    req = DeployRequest(
-        name=name,
-        image=image_uri,
-        preset_id=preset_id,
-        budget=budget,
-        runner=runner,
-        auth_mode=auth_mode,
-        model_alias=name,
-        mmproj_path=default_mmproj,
-        reasoning_effort=reasoning_effort,
-        max_instances=1,
-        register_new_api=(auth_mode != AuthMode.IAM),
-        sync_resman=(auth_mode != AuthMode.IAM),
-        dry_run=False,
-    )
-
-    console.print(render_deploy_plan(req, display_estimate, preset, auth_upgraded_from_bearer=auth_upgraded))
-
-    confirm_action = driver.select(
-        "确认以上配置与小时账单上限：",
-        [
-            ChoiceOption(title="👁️ 先预览脱敏 YAML (Dry-Run，不产生任何费用)", value="dry_run"),
-            ChoiceOption(title="🚀 确认无误，立即部署到 Cloud Run", value="deploy"),
-            ChoiceOption(title="❌ 取消", value=_SENTINEL_BACK),
-        ],
-    )
-    if confirm_action is None or confirm_action == _SENTINEL_BACK:
-        console.print("[yellow]已取消部署。[/yellow]")
-        return
-
-    req.dry_run = confirm_action == "dry_run"
-    result = engine.deploy(req, on_progress=on_progress)
-    console.print(render_deploy_result(result))
 
 
 def run_main_menu(
@@ -772,14 +1217,15 @@ def run_main_menu(
         action = drv.select(
             "请选择操作：",
             [
-                ChoiceOption(title="🚀 部署新模型（选模型/镜像 → 设小时预算 → 选卡型 → 鉴权部署）", value="deploy"),
-                ChoiceOption(title="📊 预算 & 卡型计算器（按小时预算查看可选 GPU 与月存储费）", value="presets"),
+                ChoiceOption(title="🚀 引导式部署新模型（5 步向导：选模型 → 选量化 → 预算选卡 → 勾选功能 → 部署）", value="deploy"),
+                ChoiceOption(title="🔥 热门开源模型目录 & HuggingFace 实时搜索（按分类浏览并一键部署）", value="catalog"),
+                ChoiceOption(title="📊 预算 & 卡型计算器（按小时预算对比可选 GPU 与月存储费）", value="presets"),
                 ChoiceOption(title="⚡ 唤醒模型 (wake / wake --watch)", value="wake"),
-                ChoiceOption(title="💤 立刻挂起停费 (sleep，保留镜像与 Keychain)", value="sleep"),
+                ChoiceOption(title="💤 勾选批量休眠停费 (sleep，支持空格多选停机)", value="sleep"),
                 ChoiceOption(title="📋 查看全部托管服务状态与消费 (status)", value="status"),
                 ChoiceOption(title="🛡️ 启动小时账单看门狗 (guard)", value="guard"),
                 ChoiceOption(title="🧪 端到端测试模型 (test：/health + 401 + 对话测速)", value="test"),
-                ChoiceOption(title="📦 从 HuggingFace 构建 Zstd 镜像 (build)", value="build"),
+                ChoiceOption(title="📦 仅构建 Zstd 镜像 (build)", value="build"),
                 ChoiceOption(title="📥 纳管线上 Cloud Run 服务 (adopt)", value="adopt"),
                 ChoiceOption(title="⚙️ 全局配置向导 (init)", value="init"),
                 ChoiceOption(title="🚪 退出", value=_SENTINEL_EXIT),
@@ -792,6 +1238,17 @@ def run_main_menu(
         try:
             if action == "deploy":
                 interactive_deploy_flow(engine, drv, on_progress=on_progress)
+            elif action == "catalog":
+                picked_model = pick_hf_model_from_catalog(engine, drv)
+                if picked_model is not None:
+                    go = drv.confirm(f"直接进入 {picked_model.repo_id} 的 5 步引导式部署？", default=True)
+                    if go:
+                        interactive_deploy_flow(
+                            engine,
+                            drv,
+                            on_progress=on_progress,
+                            preselected_model=picked_model,
+                        )
             elif action == "presets":
                 interactive_budget_explorer(engine, drv)
             elif action == "status":
@@ -812,7 +1269,7 @@ def run_main_menu(
                         f"如何唤醒 {svc}？",
                         [
                             ChoiceOption(title="⚡ 仅唤醒并等待 /health 就绪", value="wake"),
-                            ChoiceOption(title="🛡️ 唤醒后自动挂起小时账单看门狗 (wake --watch)", value="watch"),
+                            ChoiceOption(title="🛡️ 唤醒后自动挂载小时账单看门狗 (wake --watch)", value="watch"),
                             ChoiceOption(title="↩️ 取消", value=_SENTINEL_BACK),
                         ],
                     )
@@ -822,14 +1279,18 @@ def run_main_menu(
                         if watch_mode == "watch" and (res.ready or res.redeployed) and run_guard_fn is not None:
                             run_guard_fn(engine, name=svc, once=False, interval=30, json_output=False)
             elif action == "sleep":
-                svc = pick_managed_service(engine, drv, prompt_title="选择要立刻休眠停费的模型：")
-                if svc:
-                    disable_ch = drv.confirm("同时在 local-new-api 禁用该渠道？", default=False)
+                selected = pick_managed_services_checkbox(engine, drv)
+                if selected:
+                    disable_ch = drv.confirm("同时在 local-new-api 禁用所选服务的渠道？", default=False)
                     if disable_ch is not None:
-                        ok = drv.confirm(f"确认立即删除 {svc} Cloud Run 实例停计 GPU 费（保留镜像与密钥）？", default=True)
+                        ok = drv.confirm(
+                            f"确认立即休眠停费以下 {len(selected)} 个服务（{', '.join(selected)}）？",
+                            default=True,
+                        )
                         if ok:
-                            res = engine.sleep(svc, disable_new_api_channel=bool(disable_ch), on_progress=on_progress)
-                            console.print(render_sleep_result(res))
+                            for svc in selected:
+                                res = engine.sleep(svc, disable_new_api_channel=bool(disable_ch), on_progress=on_progress)
+                                console.print(render_sleep_result(res))
             elif action == "guard":
                 svc = pick_managed_service(engine, drv, prompt_title="选择看门狗监控范围：", allow_all=True)
                 if svc:
@@ -918,7 +1379,7 @@ def run_main_menu(
                         default_max_hourly_usd=cap,
                     )
                     path = engine.save_config(new_cfg)
-                    console.print(render_config_summary(new_cfg, path))
+                    console.print(render_config_summary(new_cfg, saved_path=path))
         except CrGpuError as exc:
             if hasattr(exc, "estimated_hourly_usd") and hasattr(exc, "max_hourly_usd"):
                 console.print(render_budget_exceeded(exc))  # type: ignore[arg-type]

@@ -14,6 +14,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 
+from rich import box
 from rich.console import Console, Group, RenderableType
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
@@ -988,3 +989,97 @@ def render_error(
     if hint:
         parts.append(Text(f"\n建议: {redact_text(hint)}", style="yellow"))
     return Panel(Group(*parts), title=safe_markup(f"❌ {title}"), border_style="red", expand=False)
+
+
+def render_step_banner(step: int, total: int, title: str, guide: str = "") -> Panel:
+    """Render a clear guided-wizard progress step header."""
+    bar = " ".join(
+        f"[bold cyan]● {i}[/bold cyan]" if i == step else (f"[green]✓ {i}[/green]" if i < step else f"[dim]○ {i}[/dim]")
+        for i in range(1, total + 1)
+    )
+    lines: list[RenderableType] = [Text.from_markup(f"{bar}   [bold]{safe_markup(title)}[/bold]")]
+    if guide:
+        lines.append(Text(guide, style="dim"))
+    return Panel(Group(*lines), border_style="cyan", expand=False)
+
+
+def render_catalog_table(
+    models: list[Any],
+    *,
+    title: str = "开源 GGUF 模型目录",
+    fetched_live: bool = False,
+) -> Table:
+    """Render categorized or search-result HuggingFace GGUF models as a crisp Rich table."""
+    from crgpu.hf_catalog import CATEGORY_META, ModelCategory, format_count
+
+    source_badge = "实时 HuggingFace Hub + 精选" if fetched_live else "内置精选预设（离线）"
+    table = Table(
+        title=safe_markup(f"{title} · [{source_badge}]"),
+        box=box.HEAVY_HEAD,
+        header_style="bold cyan",
+        show_lines=False,
+    )
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
+    table.add_column("模型仓库 (HuggingFace)", style="bold", max_width=42, overflow="ellipsis")
+    table.add_column("类型", no_wrap=True)
+    table.add_column("热度", justify="right", no_wrap=True)
+    table.add_column("推荐卡型", justify="center", no_wrap=True)
+    table.add_column("简介", max_width=36, overflow="ellipsis")
+
+    for idx, m in enumerate(models, start=1):
+        cat_label = CATEGORY_META.get(m.category, (str(m.category), "", ""))[0] if isinstance(m.category, ModelCategory) else str(m.category)
+        if m.downloads or m.likes:
+            heat = f"↓{format_count(m.downloads)} ❤{format_count(m.likes)}"
+        else:
+            heat = "⭐ 精选"
+        gpu_style = "green" if m.recommended_gpu == "l4-24g" else ("cyan" if m.recommended_gpu == "rtx6000-48g" else "yellow")
+        table.add_row(
+            str(idx),
+            safe_markup(m.repo_id),
+            safe_markup(cat_label),
+            heat,
+            Text(m.recommended_gpu, style=gpu_style),
+            safe_markup(m.description),
+        )
+    return table
+
+
+def render_gguf_files_table(
+    repo_id: str,
+    weights: list[Any],
+    mmprojs: list[Any],
+    *,
+    limit: int = 12,
+) -> Table:
+    """Render inspected `.gguf` quantization files with VRAM and recommended GPU."""
+    shown = weights[:limit]
+    caption = (
+        f"共发现 {len(weights)} 个单文件量化（展示前 {len(shown)} 个推荐档位）"
+        + (f" · 检测到多模态视觉文件 {mmprojs[0].path} ({mmprojs[0].size_gb * 1000:.0f} MB)" if mmprojs else "")
+    )
+    table = Table(
+        title=safe_markup(f"量化文件与显存匹配 · {repo_id}"),
+        caption=safe_markup(caption),
+        box=box.HEAVY_HEAD,
+        header_style="bold cyan",
+    )
+    table.add_column("#", justify="right", style="dim", no_wrap=True)
+    table.add_column("量化档位", style="bold", no_wrap=True)
+    table.add_column("文件体积", justify="right", no_wrap=True)
+    table.add_column("预估显存", justify="right", no_wrap=True)
+    table.add_column("推荐卡型", justify="center", no_wrap=True)
+    table.add_column("AR 存储月费", justify="right", no_wrap=True)
+    table.add_column("文件名")
+
+    for idx, f in enumerate(shown, start=1):
+        gpu_style = "green" if f.recommended_gpu == "l4-24g" else ("cyan" if f.recommended_gpu == "rtx6000-48g" else "yellow")
+        table.add_row(
+            str(idx),
+            safe_markup(f.quant_label),
+            f"{f.size_gb:.2f} GB" if f.size_gb > 0 else "-",
+            f"~{f.estimated_vram_gb:.1f} GB",
+            Text(f.recommended_gpu, style=gpu_style),
+            f"${f.storage_usd_per_month:.2f}/月",
+            safe_markup(f.path),
+        )
+    return table
