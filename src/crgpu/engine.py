@@ -89,6 +89,32 @@ class CrGpuEngine:
     def list_services(self) -> list[ServiceRecord]:
         return self._store.list_services()
 
+    def list_available_images(self, *, include_remote: bool = True) -> list[dict[str, Any]]:
+        """Discover ready-to-deploy images from local managed records and Artifact Registry."""
+        by_uri: dict[str, dict[str, Any]] = {}
+        for rec in self.list_services():
+            short = rec.image.rsplit("/", 1)[-1] if "/" in rec.image else rec.image
+            by_uri[rec.image] = {
+                "image": rec.image,
+                "short_name": short,
+                "size_gb": rec.storage_gb,
+                "source": "managed",
+                "service_name": rec.name,
+                "model_alias": rec.model_alias,
+            }
+        if include_remote:
+            try:
+                for item in self._gcloud.list_ar_images():
+                    uri = str(item["image"])
+                    if uri in by_uri:
+                        if not by_uri[uri].get("size_gb") and item.get("size_gb"):
+                            by_uri[uri]["size_gb"] = item["size_gb"]
+                    else:
+                        by_uri[uri] = dict(item)
+            except CrGpuError:
+                pass
+        return sorted(by_uri.values(), key=lambda x: (0 if x.get("source") == "managed" else 1, str(x.get("short_name", ""))))
+
     def _find_service(self, name: str) -> ServiceRecord | None:
         return next((record for record in self.list_services() if record.name == name), None)
 

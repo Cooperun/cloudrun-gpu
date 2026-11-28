@@ -52,6 +52,15 @@ from crgpu.ui import (
     render_wake_result,
     safe_markup,
 )
+from crgpu.wizard import (
+    get_prompt_driver,
+    interactive_deploy_flow,
+    is_interactive_tty,
+    pick_gpu_with_budget,
+    pick_hourly_budget,
+    pick_managed_service,
+    run_main_menu,
+)
 
 # ---------------------------------------------------------------------------
 # Lazy Engine Factory (supports FakeEngine injection in tests)
@@ -324,10 +333,10 @@ app = typer.Typer(
     name="crgpu",
     help=(
         "GCP Cloud Run GPU 无服务器模型生命周期管理工具。\n\n"
-        "支持 Zstd 镜像构建流式冷启、GPU 卡型选配、小时账单双层硬防护、"
-        "Bearer/Sidecar/IAM 自动鉴权、快速拉起 (wake) / 立即休眠 (sleep) 与端到端测速 (test)。"
+        "在交互终端中直接运行 `crgpu` 或 `crgpu menu` 即可进入方向键选择式控制台（选模型、看预算、选卡型、一键拉起/挂起）；"
+        "也支持完整非交互子命令与 `--json` 自动化。"
     ),
-    no_args_is_help=True,
+    no_args_is_help=False,
     pretty_exceptions_enable=False,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
@@ -339,8 +348,9 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit(code=EXIT_OK)
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
 def main(
+    ctx: typer.Context,
     version: Annotated[
         bool,
         typer.Option(
@@ -352,7 +362,39 @@ def main(
         ),
     ] = False,
 ) -> None:
-    """crgpu 命令行主入口。"""
+    """crgpu 命令行主入口（交互终端下无参数运行直接进入方向键控制台）。"""
+    if ctx.invoked_subcommand is not None:
+        return
+    if is_interactive_tty():
+        try:
+            engine = get_engine()
+            run_main_menu(
+                engine,
+                on_progress=_make_progress_printer(json_output=False),
+                run_guard_fn=_run_guard_loop,
+            )
+        except typer.Exit:
+            raise
+        except Exception as exc:
+            _fail_with_error(exc, json_output=False)
+        return
+    typer.echo(ctx.get_help())
+
+
+@app.command("menu")
+def menu_cmd() -> None:
+    """启动方向键选择式交互控制台（选模型 / 设小时预算 / 选卡型 / 一键拉起与休眠）。"""
+    try:
+        engine = get_engine()
+        run_main_menu(
+            engine,
+            on_progress=_make_progress_printer(json_output=False),
+            run_guard_fn=_run_guard_loop,
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=False)
 
 
 # ---------------------------------------------------------------------------
@@ -878,6 +920,16 @@ def deploy_cmd(
         engine = get_engine()
         cfg = engine.load_config()
         interactive = not yes and not json_output
+        use_arrow_ui = interactive and is_interactive_tty()
+
+        # When invoked as bare `crgpu deploy` in a real TTY, launch the full arrow-key wizard.
+        if use_arrow_ui and not resolved_name and not resolved_image and not gpu and max_hourly is None and not dry_run:
+            interactive_deploy_flow(
+                engine,
+                get_prompt_driver(),
+                on_progress=_make_progress_printer(json_output=False),
+            )
+            return
 
         if not resolved_name:
             if interactive:
@@ -894,7 +946,13 @@ def deploy_cmd(
         resolved_max_hourly = max_hourly
         if resolved_max_hourly is None:
             default_cap = cfg.default_max_hourly_usd
-            if interactive and not dry_run:
+            if use_arrow_ui and not dry_run:
+                picked_cap = pick_hourly_budget(get_prompt_driver(), default_cap=default_cap)
+                if picked_cap is None:
+                    get_console().print("[yellow]已取消部署。[/yellow]")
+                    raise typer.Exit(code=EXIT_OK)
+                resolved_max_hourly = picked_cap
+            elif interactive and not dry_run:
                 resolved_max_hourly = typer.prompt(
                     "小时账单硬上限 (USD/h)",
                     default=default_cap,
@@ -907,7 +965,20 @@ def deploy_cmd(
 
         resolved_preset = gpu
         if not resolved_preset:
-            if interactive:
+            if use_arrow_ui:
+                picked_gpu = pick_gpu_with_budget(
+                    engine,
+                    get_prompt_driver(),
+                    max_hourly_usd=resolved_max_hourly,
+                    zonal=zonal,
+                    max_instances=max_instances,
+                    sidecar=is_sidecar,
+                )
+                if picked_gpu is None:
+                    get_console().print("[yellow]已取消部署。[/yellow]")
+                    raise typer.Exit(code=EXIT_OK)
+                resolved_preset, resolved_max_hourly, zonal = picked_gpu
+            elif interactive:
                 resolved_preset = _prompt_select_preset(
                     engine,
                     max_hourly_usd=resolved_max_hourly,
@@ -1174,7 +1245,10 @@ def _run_guard_loop(
 
 @app.command("wake")
 def wake_cmd(
-    name: Annotated[str, typer.Argument(help="需要拉起的托管服务名称。")],
+    name: Annotated[
+        str | None,
+        typer.Argument(help="需要拉起的托管服务名称（交互终端留空时弹出方向键列表选择）。"),
+    ] = None,
     timeout: Annotated[
         int,
         typer.Option("--timeout", help="等待 /health 就绪的超时时间（秒）。"),
@@ -1199,12 +1273,22 @@ def wake_cmd(
     ] = False,
 ) -> None:
     """快速拉起服务（若已休眠则自动用保留的 AR Zstd 镜像重建）。"""
+    resolved_name = name or ""
     try:
         # Validate ALL numeric parameters BEFORE invoking any cloud wake/redeploy action.
         _require_positive_int("--timeout", timeout)
         _require_positive_int("--interval", interval)
 
         engine = get_engine()
+        if not resolved_name:
+            if not json_output and is_interactive_tty():
+                picked = pick_managed_service(engine, get_prompt_driver(), prompt_title="选择要唤醒的托管模型：")
+                if not picked:
+                    raise typer.Exit(code=EXIT_OK)
+                resolved_name = picked
+            else:
+                raise ValueError("非交互模式下必须指定服务名称。")
+        name = resolved_name
         started = time.monotonic()
 
         if not json_output:
@@ -1287,7 +1371,10 @@ def wake_cmd(
 
 @app.command("sleep")
 def sleep_cmd(
-    name: Annotated[str, typer.Argument(help="需要立即休眠停费的服务名称。")],
+    name: Annotated[
+        str | None,
+        typer.Argument(help="需要立即休眠停费的服务名称（交互终端留空时弹出方向键列表选择）。"),
+    ] = None,
     disable_channel: Annotated[
         bool,
         typer.Option("--disable-channel", help="同时禁用 local-new-api 中关联的渠道。"),
@@ -1302,7 +1389,19 @@ def sleep_cmd(
     ] = False,
 ) -> None:
     """立刻删除 Cloud Run 实例停计 GPU 费（保留 AR 镜像与 Keychain 密钥）。"""
+    resolved_name = name or ""
     try:
+        engine = get_engine()
+        if not resolved_name:
+            if not json_output and not yes and is_interactive_tty():
+                picked = pick_managed_service(engine, get_prompt_driver(), prompt_title="选择要立即休眠停费的模型：")
+                if not picked:
+                    raise typer.Exit(code=EXIT_OK)
+                resolved_name = picked
+            else:
+                raise ValueError("非交互模式下必须指定服务名称。")
+        name = resolved_name
+
         if not yes and not json_output:
             confirmed = typer.confirm(
                 f"确认立即休眠 '{name}'（删除 Cloud Run 实例停计 GPU 费，保留 AR 镜像与 Keychain 凭据）？",
@@ -1312,7 +1411,6 @@ def sleep_cmd(
                 get_console().print("[yellow]已取消休眠。[/yellow]")
                 raise typer.Exit(code=EXIT_ERROR)
 
-        engine = get_engine()
         result = engine.sleep(
             name,
             disable_new_api_channel=disable_channel,
@@ -1423,7 +1521,10 @@ def status_cmd(
 
 @app.command("test")
 def test_cmd(
-    name: Annotated[str, typer.Argument(help="待测试的托管服务名称。")],
+    name: Annotated[
+        str | None,
+        typer.Argument(help="待测试的托管服务名称（交互终端留空时弹出方向键列表选择）。"),
+    ] = None,
     prompt: Annotated[
         str,
         typer.Option("--prompt", help="端到端对话验证提示词。"),
@@ -1442,10 +1543,20 @@ def test_cmd(
     ] = False,
 ) -> None:
     """执行端到端 /health、未鉴权 401 防护（IAM 模式自动跳过）、/v1/models 与对话测速验证。"""
+    resolved_name = name or ""
     try:
         _require_positive_int("--max-tokens", max_tokens)
 
         engine = get_engine()
+        if not resolved_name:
+            if not json_output and is_interactive_tty():
+                picked = pick_managed_service(engine, get_prompt_driver(), prompt_title="选择要端到端测试的模型：")
+                if not picked:
+                    raise typer.Exit(code=EXIT_OK)
+                resolved_name = picked
+            else:
+                raise ValueError("非交互模式下必须指定服务名称。")
+        name = resolved_name
         record = engine.get_service(name)
         result = engine.test_service(
             name,

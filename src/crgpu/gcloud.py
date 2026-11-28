@@ -479,6 +479,64 @@ class Gcloud:
             return largest_manifest / 1_000_000_000
         raise GcloudError("Artifact Registry did not return an image size.")
 
+    def list_ar_images(self, repo: str | None = None) -> list[dict[str, object]]:
+        """List tagged images in an Artifact Registry Docker repository with best-effort sizes."""
+        target_repo = repo or self.config.ar_repo
+        if not target_repo or not self.config.project_id:
+            return []
+        location_root = f"{self.config.region}-docker.pkg.dev/{self.config.project_id}/{target_repo}"
+        result = self._call([
+            "artifacts", "docker", "images", "list", location_root, "--include-tags", "--format=json",
+        ])
+        try:
+            raw_items = json.loads(result)
+        except (TypeError, ValueError):
+            raise GcloudError("Artifact Registry returned an invalid image list.") from None
+        if not isinstance(raw_items, list):
+            return []
+
+        largest_by_pkg: dict[str, int] = {}
+        tagged_entries: list[tuple[str, str, int]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            pkg = item.get("package")
+            if not isinstance(pkg, str) or not pkg:
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            raw_size = str(meta.get("imageSizeBytes"))
+            size = int(raw_size) if raw_size.isdecimal() else 0
+            if meta.get("mediaType") in _IMAGE_MANIFEST_TYPES and size >= 10_000:
+                largest_by_pkg[pkg] = max(largest_by_pkg.get(pkg, 0), size)
+            elif size >= 10_000:
+                largest_by_pkg[pkg] = max(largest_by_pkg.get(pkg, 0), size)
+            tags = item.get("tags") or []
+            if isinstance(tags, str):
+                tags = [v.strip() for v in tags.split(",") if v.strip()]
+            elif not isinstance(tags, list):
+                tags = []
+            for tag in tags:
+                if isinstance(tag, str) and tag:
+                    tagged_entries.append((pkg, tag, size))
+
+        seen: set[str] = set()
+        results: list[dict[str, object]] = []
+        for pkg, tag, size in tagged_entries:
+            uri = f"{pkg}:{tag}"
+            if uri in seen:
+                continue
+            seen.add(uri)
+            effective_size = size if size > 0 else largest_by_pkg.get(pkg, 0)
+            size_gb = effective_size / 1_000_000_000 if effective_size > 0 else 0.0
+            short_name = pkg.rsplit("/", 1)[-1]
+            results.append({
+                "image": uri,
+                "short_name": f"{short_name}:{tag}",
+                "size_gb": size_gb,
+                "source": "artifact_registry",
+            })
+        return sorted(results, key=lambda x: str(x["short_name"]))
+
     def cleanup_gcs_objects(self, uris: list[str]) -> bool:
         if not uris:
             return False
