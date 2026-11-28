@@ -1,0 +1,1481 @@
+"""Pure-CLI Typer entrypoint for `cloudrun-gpu` (`crgpu`)."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from collections.abc import Callable
+from dataclasses import asdict, is_dataclass
+from enum import Enum
+from typing import Annotated, Any
+
+import typer
+from rich.panel import Panel
+from rich.text import Text
+
+from crgpu import __version__
+from crgpu.contracts import (
+    AuthError,
+    AuthMode,
+    BudgetExceededError,
+    BuildRequest,
+    CrGpuEngineProtocol,
+    CrGpuError,
+    DeployRequest,
+    GcloudError,
+    GlobalConfig,
+    HourlyBudgetPolicy,
+    QuotaExceededError,
+    RunnerType,
+    RuntimeState,
+    ServiceNotFoundError,
+)
+from crgpu.ui import (
+    USD_TO_CNY,
+    apply_sidecar_overhead,
+    get_console,
+    mask_secret_ref,
+    redact_text,
+    render_adopt_result,
+    render_budget_exceeded,
+    render_build_result,
+    render_config_summary,
+    render_deploy_plan,
+    render_deploy_result,
+    render_error,
+    render_guard_ticks,
+    render_presets_table,
+    render_sleep_result,
+    render_status_table,
+    render_test_result,
+    render_wake_result,
+    safe_markup,
+)
+
+# ---------------------------------------------------------------------------
+# Lazy Engine Factory (supports FakeEngine injection in tests)
+# ---------------------------------------------------------------------------
+
+_ENGINE_FACTORY: Callable[[], CrGpuEngineProtocol] | None = None
+
+
+def set_engine_factory(factory: Callable[[], CrGpuEngineProtocol] | None) -> None:
+    """Override the engine factory (used by tests to inject a FakeEngine)."""
+    global _ENGINE_FACTORY
+    _ENGINE_FACTORY = factory
+
+
+def get_engine() -> CrGpuEngineProtocol:
+    """Return an engine instance via injected factory or lazy real CrGpuEngine import."""
+    if _ENGINE_FACTORY is not None:
+        return _ENGINE_FACTORY()
+    from crgpu.engine import CrGpuEngine
+
+    return CrGpuEngine()
+
+
+# ---------------------------------------------------------------------------
+# Exit Codes, Validation & JSON Serialization Helpers
+# ---------------------------------------------------------------------------
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_BUDGET_EXCEEDED = 2
+EXIT_QUOTA_EXCEEDED = 3
+EXIT_NOT_FOUND = 4
+EXIT_AUTH_ERROR = 5
+EXIT_SLEEP_FAILED = 5
+EXIT_GCLOUD_ERROR = 6
+
+_VALID_REASONING_EFFORTS = {"", "none", "low", "medium", "high"}
+_BUILD_OK_STATUSES = {"SUCCESS", "DRY_RUN"}
+_SENSITIVE_ENV_KEYWORDS = ("KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CREDENTIAL")
+_SIDECAR_ONLY_RUNNERS = (RunnerType.OLLAMA, RunnerType.CUSTOM)
+
+
+def _require_positive_float(flag: str, value: float) -> float:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{flag} 必须是大于 0 的有限数值（当前值: {value}）。")
+    return value
+
+
+def _require_positive_int(flag: str, value: int) -> int:
+    if value < 1:
+        raise ValueError(f"{flag} 必须是大于等于 1 的整数（当前值: {value}）。")
+    return value
+
+
+def _resolve_effective_auth(runner: RunnerType, auth: AuthMode) -> tuple[AuthMode, bool]:
+    """Mirror core engine auth upgrade: ollama/custom runners upgrade bearer -> sidecar."""
+    if auth == AuthMode.BEARER and runner in _SIDECAR_ONLY_RUNNERS:
+        return AuthMode.SIDECAR, True
+    return auth, False
+
+
+def _sanitize_value(obj: Any, *, key_name: str = "") -> Any:
+    """Recursively convert dataclasses/enums and redact any secrets or credential refs."""
+    if is_dataclass(obj) and not isinstance(obj, type):
+        obj = asdict(obj)
+
+    if isinstance(obj, Enum):
+        return obj.value
+
+    if isinstance(obj, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_str = str(k)
+            if key_str == "secret_ref" and isinstance(v, str):
+                sanitized[key_str] = mask_secret_ref(v)
+            elif key_str == "extra_env" and isinstance(v, dict):
+                sanitized[key_str] = {
+                    ek: (
+                        "[REDACTED]"
+                        if any(word in str(ek).upper() for word in _SENSITIVE_ENV_KEYWORDS)
+                        else redact_text(str(ev))
+                    )
+                    for ek, ev in v.items()
+                }
+            else:
+                sanitized[key_str] = _sanitize_value(v, key_name=key_str)
+        return sanitized
+
+    if isinstance(obj, list):
+        return [_sanitize_value(item) for item in obj]
+
+    if isinstance(obj, tuple):
+        return [_sanitize_value(item) for item in obj]
+
+    if isinstance(obj, str):
+        if key_name == "secret_ref":
+            return mask_secret_ref(obj)
+        return redact_text(obj)
+
+    return obj
+
+
+def _emit_json(payload: Any) -> None:
+    """Write a single strict, ANSI-free JSON document to stdout."""
+    clean = _sanitize_value(payload)
+    typer.echo(json.dumps(clean, ensure_ascii=False, indent=2, allow_nan=False))
+
+
+def _emit_jsonl(payload: Any) -> None:
+    """Write a single compact JSONL line (strict RFC 8259, no ANSI) to stdout."""
+    clean = _sanitize_value(payload)
+    typer.echo(
+        json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    )
+
+
+def _fail_with_error(
+    exc: Exception,
+    *,
+    json_output: bool = False,
+    jsonl_output: bool = False,
+    service_name: str = "",
+    image: str = "",
+) -> None:
+    """Render a friendly, redacted error (or JSON error object) and exit non-zero."""
+    emit = _emit_jsonl if jsonl_output else _emit_json
+
+    if isinstance(exc, BudgetExceededError):
+        if json_output:
+            emit(
+                {
+                    "ok": False,
+                    "error_type": "BudgetExceededError",
+                    "message": redact_text(str(exc)),
+                    "estimated_hourly_usd": exc.estimated_hourly_usd,
+                    "max_hourly_usd": exc.max_hourly_usd,
+                    "suggested_presets": exc.suggested_presets,
+                }
+            )
+        else:
+            get_console().print(
+                render_budget_exceeded(exc, service_name=service_name, image=image)
+            )
+        raise typer.Exit(code=EXIT_BUDGET_EXCEEDED)
+
+    if isinstance(exc, QuotaExceededError):
+        if json_output:
+            emit(
+                {
+                    "ok": False,
+                    "error_type": "QuotaExceededError",
+                    "message": redact_text(str(exc)),
+                }
+            )
+        else:
+            get_console().print(
+                render_error(
+                    "区域配额超限 (QuotaExceededError)",
+                    str(exc),
+                    hint="可更换更小内存的卡型（如 l4-24g / rtx6000-48g），或在 `crgpu init` 中核对区域内存配额。",
+                )
+            )
+        raise typer.Exit(code=EXIT_QUOTA_EXCEEDED)
+
+    if isinstance(exc, ServiceNotFoundError):
+        if json_output:
+            emit(
+                {
+                    "ok": False,
+                    "error_type": "ServiceNotFoundError",
+                    "message": redact_text(str(exc)),
+                }
+            )
+        else:
+            get_console().print(
+                render_error(
+                    "未找到托管服务 (ServiceNotFoundError)",
+                    str(exc),
+                    hint="运行 `crgpu status` 查看当前已纳管服务，或使用 `crgpu adopt` 纳管线上已有服务。",
+                )
+            )
+        raise typer.Exit(code=EXIT_NOT_FOUND)
+
+    if isinstance(exc, AuthError):
+        if json_output:
+            emit(
+                {
+                    "ok": False,
+                    "error_type": "AuthError",
+                    "message": redact_text(str(exc)),
+                }
+            )
+        else:
+            get_console().print(
+                render_error(
+                    "鉴权 / Keychain 失败 (AuthError)",
+                    str(exc),
+                    hint="请检查 macOS Keychain 解锁状态或凭据引用路径（keychain://...）。",
+                )
+            )
+        raise typer.Exit(code=EXIT_AUTH_ERROR)
+
+    if isinstance(exc, GcloudError):
+        if json_output:
+            emit(
+                {
+                    "ok": False,
+                    "error_type": "GcloudError",
+                    "message": redact_text(str(exc)),
+                    "returncode": exc.returncode,
+                    "stderr": redact_text(exc.stderr),
+                }
+            )
+        else:
+            get_console().print(
+                render_error(
+                    "gcloud 命令执行失败 (GcloudError)",
+                    str(exc),
+                    details=exc.stderr,
+                    hint="请确认 gcloud 已登录、代理配置正确且目标区域支持该 GPU 卡型。",
+                )
+            )
+        raise typer.Exit(code=EXIT_GCLOUD_ERROR)
+
+    if isinstance(exc, (CrGpuError, ValueError, KeyError)):
+        if json_output:
+            emit(
+                {
+                    "ok": False,
+                    "error_type": type(exc).__name__,
+                    "message": redact_text(str(exc)),
+                }
+            )
+        else:
+            get_console().print(render_error("操作失败", str(exc)))
+        raise typer.Exit(code=EXIT_ERROR)
+
+    # Catch-all boundary: never leak raw Python tracebacks or local secrets to terminal.
+    err_type = type(exc).__name__
+    safe_msg = redact_text(str(exc)) or err_type
+    if json_output:
+        emit({"ok": False, "error_type": err_type, "message": safe_msg})
+    else:
+        get_console().print(
+            render_error(
+                f"未预期错误 ({err_type})",
+                safe_msg,
+                hint="请检查配置与运行环境，如持续复现请运行 `crgpu status` 核对服务状态。",
+            )
+        )
+    raise typer.Exit(code=EXIT_ERROR)
+
+
+def _make_progress_printer(*, json_output: bool) -> Callable[[str], None] | None:
+    if json_output:
+        return None
+    console = get_console()
+
+    def _on_progress(message: str) -> None:
+        console.print(f"[dim]▸ {safe_markup(message)}[/dim]")
+
+    return _on_progress
+
+
+# ---------------------------------------------------------------------------
+# Typer Application
+# ---------------------------------------------------------------------------
+
+app = typer.Typer(
+    name="crgpu",
+    help=(
+        "GCP Cloud Run GPU 无服务器模型生命周期管理工具。\n\n"
+        "支持 Zstd 镜像构建流式冷启、GPU 卡型选配、小时账单双层硬防护、"
+        "Bearer/Sidecar/IAM 自动鉴权、快速拉起 (wake) / 立即休眠 (sleep) 与端到端测速 (test)。"
+    ),
+    no_args_is_help=True,
+    pretty_exceptions_enable=False,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"crgpu {__version__}")
+        raise typer.Exit(code=EXIT_OK)
+
+
+@app.callback()
+def main(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="显示 crgpu 版本号并退出。",
+        ),
+    ] = False,
+) -> None:
+    """crgpu 命令行主入口。"""
+
+
+# ---------------------------------------------------------------------------
+# 1. crgpu init
+# ---------------------------------------------------------------------------
+
+
+@app.command("init")
+def init_cmd(
+    project: Annotated[str | None, typer.Option("--project", help="GCP Project ID。")] = None,
+    region: Annotated[str | None, typer.Option("--region", help="GCP 区域（如 us-central1）。")] = None,
+    gcloud_bin: Annotated[
+        str | None,
+        typer.Option("--gcloud-bin", help="gcloud 可执行文件路径（留空自动探测）。"),
+    ] = None,
+    proxy: Annotated[
+        str | None,
+        typer.Option("--proxy", help="可选代理地址（如 http://127.0.0.1:7890）。"),
+    ] = None,
+    default_max_hourly: Annotated[
+        float | None,
+        typer.Option("--default-max-hourly", help="默认小时账单上限（USD/h）。"),
+    ] = None,
+    memory_quota: Annotated[
+        int | None,
+        typer.Option("--memory-quota", help="区域内存配额（GiB，us-central1 默认 40）。"),
+    ] = None,
+    new_api_url: Annotated[
+        str | None,
+        typer.Option("--new-api-url", help="local-new-api 服务地址。"),
+    ] = None,
+    new_api_creds: Annotated[
+        str | None,
+        typer.Option("--new-api-creds", help="local-new-api 凭据文件路径。"),
+    ] = None,
+    new_api_env: Annotated[
+        str | None,
+        typer.Option("--new-api-env", help="local-new-api gateway.env 路径。"),
+    ] = None,
+    resman_dir: Annotated[
+        str | None,
+        typer.Option("--resman-dir", help="resman 资源台账项目目录。"),
+    ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="非交互模式，直接使用传参或默认值保存配置。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """初始化或更新 ~/.config/crgpu/config.toml 全局配置。"""
+    try:
+        if default_max_hourly is not None:
+            _require_positive_float("--default-max-hourly", default_max_hourly)
+        if memory_quota is not None:
+            _require_positive_int("--memory-quota", memory_quota)
+
+        engine = get_engine()
+        try:
+            cfg = engine.load_config()
+        except Exception:
+            cfg = GlobalConfig()
+
+        if project is not None:
+            cfg.project_id = project
+        if region is not None:
+            cfg.region = region
+        if gcloud_bin is not None:
+            cfg.gcloud_bin = gcloud_bin
+        if proxy is not None:
+            cfg.proxy_url = proxy
+        if default_max_hourly is not None:
+            cfg.default_max_hourly_usd = default_max_hourly
+        if memory_quota is not None:
+            cfg.regional_memory_quota_gi = memory_quota
+        if new_api_url is not None:
+            cfg.new_api_url = new_api_url
+        if new_api_creds is not None:
+            cfg.new_api_creds_file = new_api_creds
+        if new_api_env is not None:
+            cfg.new_api_gateway_env = new_api_env
+        if resman_dir is not None:
+            cfg.resman_project_dir = resman_dir
+
+        if not yes and not json_output:
+            if project is None:
+                cfg.project_id = typer.prompt("GCP Project ID", default=cfg.project_id)
+            if region is None:
+                cfg.region = typer.prompt("GCP Region", default=cfg.region)
+            if gcloud_bin is None:
+                cfg.gcloud_bin = typer.prompt(
+                    "gcloud 路径（留空自动探测）",
+                    default=cfg.gcloud_bin,
+                )
+            if proxy is None:
+                cfg.proxy_url = typer.prompt(
+                    "代理地址（可选，留空跳过）",
+                    default=cfg.proxy_url,
+                )
+            if default_max_hourly is None:
+                cfg.default_max_hourly_usd = typer.prompt(
+                    "默认小时账单上限 (USD/h)",
+                    default=cfg.default_max_hourly_usd,
+                    type=float,
+                )
+            if memory_quota is None:
+                cfg.regional_memory_quota_gi = typer.prompt(
+                    "区域内存配额 (GiB)",
+                    default=cfg.regional_memory_quota_gi,
+                    type=int,
+                )
+            if new_api_url is None:
+                cfg.new_api_url = typer.prompt("local-new-api 地址", default=cfg.new_api_url)
+            if new_api_creds is None:
+                cfg.new_api_creds_file = typer.prompt(
+                    "local-new-api 凭据文件路径",
+                    default=cfg.new_api_creds_file,
+                )
+            if resman_dir is None:
+                cfg.resman_project_dir = typer.prompt(
+                    "resman 项目路径",
+                    default=cfg.resman_project_dir,
+                )
+
+        _require_positive_float("--default-max-hourly", cfg.default_max_hourly_usd)
+        _require_positive_int("--memory-quota", cfg.regional_memory_quota_gi)
+
+        saved_path = engine.save_config(cfg)
+        if json_output:
+            _emit_json({"ok": True, "config_path": saved_path, "config": cfg})
+        else:
+            get_console().print(render_config_summary(cfg, saved_path=saved_path))
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# 2. crgpu presets
+# ---------------------------------------------------------------------------
+
+
+@app.command("presets")
+def presets_cmd(
+    max_hourly: Annotated[
+        float | None,
+        typer.Option("--max-hourly", help="按小时账单上限（USD/h）标记卡型是否在预算内。"),
+    ] = None,
+    zonal: Annotated[
+        bool,
+        typer.Option("--zonal/--no-zonal", help="按开启 GPU 区域冗余计价（默认关闭可省 ~36%）。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """查看全部 GPU 卡型规格、实时小时价与小时预算匹配结果。"""
+    try:
+        if max_hourly is not None:
+            _require_positive_float("--max-hourly", max_hourly)
+
+        engine = get_engine()
+        presets = engine.list_presets()
+        estimates = {
+            preset.id: engine.estimate_cost(preset.id, max_instances=1, zonal_redundancy=zonal)
+            for preset in presets
+        }
+
+        if json_output:
+            items: list[dict[str, Any]] = []
+            for preset in presets:
+                est = estimates[preset.id]
+                entry: dict[str, Any] = {
+                    "preset": asdict(preset),
+                    "estimate": asdict(est),
+                    "estimated_cny_per_hour": round(est.per_instance_usd_per_hour * USD_TO_CNY, 2),
+                }
+                if max_hourly is not None:
+                    entry["within_budget"] = est.max_total_usd_per_hour <= max_hourly + 1e-9
+                items.append(entry)
+            _emit_json(
+                {
+                    "zonal_redundancy": zonal,
+                    "max_hourly_usd": max_hourly,
+                    "presets": items,
+                }
+            )
+            return
+
+        get_console().print(
+            render_presets_table(
+                presets,
+                estimates,
+                max_hourly_usd=max_hourly,
+                zonal=zonal,
+            )
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# 3. crgpu build
+# ---------------------------------------------------------------------------
+
+
+@app.command("build")
+def build_cmd(
+    name: Annotated[str, typer.Option("--name", help="产物与镜像短名称。")],
+    hf: Annotated[str, typer.Option("--hf", help="HuggingFace 仓库（如 owner/model-GGUF）。")],
+    gguf: Annotated[str, typer.Option("--gguf", help="目标 GGUF 模型文件名。")],
+    mmproj: Annotated[
+        str | None,
+        typer.Option("--mmproj", help="可选多模态投影器 mmproj GGUF 文件名。"),
+    ] = None,
+    tag: Annotated[str, typer.Option("--tag", help="Artifact Registry 镜像标签。")] = "latest",
+    base_image: Annotated[
+        str,
+        typer.Option("--base-image", help="自定义基础镜像（留空使用默认 CUDA llama.cpp）。"),
+    ] = "",
+    keep_gcs: Annotated[
+        bool,
+        typer.Option("--keep-gcs", help="构建完成后保留 GCS 暂存 GGUF 文件（默认自动清理）。"),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="仅生成并高亮输出 Cloud Build YAML，不提交云端构建。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """从 HuggingFace GGUF 通过 Cloud Build 构建 Zstd 流式加载镜像。"""
+    try:
+        engine = get_engine()
+        req = BuildRequest(
+            name=name,
+            hf_repo=hf,
+            gguf_file=gguf,
+            mmproj_file=mmproj,
+            base_image=base_image,
+            tag=tag,
+            cleanup_gcs=not keep_gcs,
+            dry_run=dry_run,
+        )
+        result = engine.build_image(
+            req,
+            on_progress=_make_progress_printer(json_output=json_output),
+        )
+        status_upper = (result.status or "UNKNOWN").strip().upper()
+        if json_output:
+            _emit_json(result)
+        else:
+            get_console().print(render_build_result(result))
+
+        if status_upper not in _BUILD_OK_STATUSES:
+            raise typer.Exit(code=EXIT_ERROR)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+# ---------------------------------------------------------------------------
+# 4. crgpu deploy
+# ---------------------------------------------------------------------------
+
+
+def _prompt_select_preset(
+    engine: CrGpuEngineProtocol,
+    *,
+    max_hourly_usd: float | None,
+    zonal: bool,
+    max_instances: int = 1,
+    sidecar: bool = False,
+) -> str:
+    """Render presets table (matching instance count & sidecar overhead) and prompt user."""
+    presets = engine.list_presets()
+    if not presets:
+        raise ValueError("引擎未提供任何可用 GPU 卡型。")
+
+    estimates = {}
+    for p in presets:
+        est = engine.estimate_cost(p.id, max_instances=max_instances, zonal_redundancy=zonal)
+        estimates[p.id] = apply_sidecar_overhead(est) if sidecar else est
+
+    console = get_console()
+    console.print(
+        render_presets_table(
+            presets,
+            estimates,
+            max_hourly_usd=max_hourly_usd,
+            zonal=zonal,
+            max_instances=max_instances,
+            sidecar=sidecar,
+        )
+    )
+
+    valid_ids = [p.id for p in presets]
+    default_id = valid_ids[0]
+    if max_hourly_usd is not None:
+        affordable = [
+            p.id
+            for p in presets
+            if estimates[p.id].max_total_usd_per_hour <= max_hourly_usd + 1e-9
+        ]
+        if affordable:
+            default_id = affordable[-1]
+
+    while True:
+        choice = typer.prompt(
+            f"请选择 GPU 卡型 ({'/'.join(valid_ids)})",
+            default=default_id,
+        ).strip()
+        if choice in valid_ids:
+            return choice
+        if choice.isdigit():
+            idx = int(choice) - 1
+            if 0 <= idx < len(valid_ids):
+                return valid_ids[idx]
+        console.print(f"[red]无效卡型 '{safe_markup(choice)}'，可选值: {', '.join(valid_ids)}[/red]")
+
+
+@app.command("deploy")
+def deploy_cmd(
+    name: Annotated[
+        str | None,
+        typer.Option(
+            "--name",
+            help="Cloud Run 服务名称（小写字母、数字与连字符）。",
+            rich_help_panel="核心部署参数",
+        ),
+    ] = None,
+    image: Annotated[
+        str | None,
+        typer.Option(
+            "--image",
+            help="镜像地址（完整 AR URI、短名或外部镜像）。",
+            rich_help_panel="核心部署参数",
+        ),
+    ] = None,
+    gpu: Annotated[
+        str | None,
+        typer.Option(
+            "--gpu",
+            "--preset",
+            help="GPU 卡型 ID（l4-24g / rtx6000-48g / rtx6000-96g；缺省时交互选择）。",
+            rich_help_panel="核心部署参数",
+        ),
+    ] = None,
+    max_hourly: Annotated[
+        float | None,
+        typer.Option(
+            "--max-hourly",
+            help="小时账单硬上限（USD/h，缺省读取全局默认值）。",
+            rich_help_panel="小时账单与休眠策略",
+        ),
+    ] = None,
+    auto_sleep: Annotated[
+        int,
+        typer.Option(
+            "--auto-sleep",
+            help="唤醒后自动休眠时长（分钟，0 表示关闭；由 `crgpu guard` 强制执行）。",
+            rich_help_panel="小时账单与休眠策略",
+        ),
+    ] = 30,
+    idle_sleep: Annotated[
+        int,
+        typer.Option(
+            "--idle-sleep",
+            help="空闲休眠策略阈值（分钟，0=关闭；当前作为策略元数据记录，实际无请求自动缩容由 Cloud Run 平台接管）。",
+            rich_help_panel="小时账单与休眠策略",
+        ),
+    ] = 10,
+    max_instances: Annotated[
+        int,
+        typer.Option(
+            "--max-instances",
+            help="最大弹性实例数（默认 1，严格控制峰值小时账单）。",
+            rich_help_panel="小时账单与休眠策略",
+        ),
+    ] = 1,
+    zonal: Annotated[
+        bool,
+        typer.Option(
+            "--zonal/--no-zonal",
+            help="是否开启 GPU 区域冗余（默认 --no-zonal 省 ~36%）。",
+            rich_help_panel="小时账单与休眠策略",
+        ),
+    ] = False,
+    auth: Annotated[
+        AuthMode,
+        typer.Option(
+            "--auth",
+            help="鉴权模式：bearer（原生 Key）/ sidecar（代理，ollama/custom 自动升级）/ iam。",
+            rich_help_panel="推理与鉴权参数",
+        ),
+    ] = AuthMode.BEARER,
+    runner: Annotated[
+        RunnerType,
+        typer.Option(
+            "--runner",
+            help="推理运行时：llama.cpp / vllm / sglang / ollama / custom。",
+            rich_help_panel="推理与鉴权参数",
+        ),
+    ] = RunnerType.LLAMA_CPP,
+    model_alias: Annotated[
+        str,
+        typer.Option(
+            "--model-alias",
+            help="对外暴露的 OpenAI 模型名（默认同服务名）。",
+            rich_help_panel="推理与鉴权参数",
+        ),
+    ] = "",
+    model_path: Annotated[
+        str,
+        typer.Option(
+            "--model-path",
+            help="容器内模型路径（如 /models/model.gguf）。",
+            rich_help_panel="推理与鉴权参数",
+        ),
+    ] = "",
+    mmproj_path: Annotated[
+        str,
+        typer.Option(
+            "--mmproj-path",
+            help="容器内可选 mmproj 路径。",
+            rich_help_panel="推理与鉴权参数",
+        ),
+    ] = "",
+    ctx_size: Annotated[
+        int,
+        typer.Option(
+            "--ctx-size",
+            help="上下文长度（默认 65536）。",
+            rich_help_panel="推理与鉴权参数",
+        ),
+    ] = 65536,
+    n_parallel: Annotated[
+        int,
+        typer.Option(
+            "--n-parallel",
+            help="并行推理槽位数（默认 2）。",
+            rich_help_panel="推理与鉴权参数",
+        ),
+    ] = 2,
+    reasoning_effort: Annotated[
+        str,
+        typer.Option(
+            "--reasoning-effort",
+            help="推理强度覆盖：留空 / none / low / medium / high。",
+            rich_help_panel="推理与鉴权参数",
+        ),
+    ] = "",
+    register_newapi: Annotated[
+        bool,
+        typer.Option(
+            "--register-newapi/--no-register-newapi",
+            help="部署后自动注册/更新 local-new-api 渠道。",
+            rich_help_panel="生态集成与输出",
+        ),
+    ] = True,
+    sync_resman: Annotated[
+        bool,
+        typer.Option(
+            "--sync-resman/--no-sync-resman",
+            help="部署后自动同步 resman 资源台账。",
+            rich_help_panel="生态集成与输出",
+        ),
+    ] = True,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="仅校验预算与输出部署计划/YAML，不实际触发云端部署。",
+            rich_help_panel="生态集成与输出",
+        ),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option(
+            "--yes",
+            "-y",
+            help="跳过交互式确认卡片，直接执行部署。",
+            rich_help_panel="生态集成与输出",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="输出机器可读的纯 JSON（无 ANSI 转义字符）。",
+            rich_help_panel="生态集成与输出",
+        ),
+    ] = False,
+) -> None:
+    """部署 Cloud Run GPU 服务，并在部署前强制执行小时账单上限校验。"""
+    resolved_name = name or ""
+    resolved_image = image or ""
+    try:
+        if reasoning_effort not in _VALID_REASONING_EFFORTS:
+            raise ValueError(
+                f"无效的 --reasoning-effort 值 '{reasoning_effort}'，可选值: '' / none / low / medium / high。"
+            )
+        _require_positive_int("--max-instances", max_instances)
+        _require_positive_int("--ctx-size", ctx_size)
+        _require_positive_int("--n-parallel", n_parallel)
+        if auto_sleep < 0 or idle_sleep < 0:
+            raise ValueError("--auto-sleep 与 --idle-sleep 不能为负数。")
+        if max_hourly is not None:
+            _require_positive_float("--max-hourly", max_hourly)
+
+        effective_auth, auth_upgraded = _resolve_effective_auth(runner, auth)
+        is_sidecar = effective_auth == AuthMode.SIDECAR
+
+        engine = get_engine()
+        cfg = engine.load_config()
+        interactive = not yes and not json_output
+
+        if not resolved_name:
+            if interactive:
+                resolved_name = typer.prompt("Cloud Run 服务名称 (如 qwen38-27b)").strip()
+            else:
+                raise ValueError("非交互模式下必须指定 --name。")
+
+        if not resolved_image:
+            if interactive:
+                resolved_image = typer.prompt("容器镜像地址 (AR URI 或外部镜像)").strip()
+            else:
+                raise ValueError("非交互模式下必须指定 --image。")
+
+        resolved_max_hourly = max_hourly
+        if resolved_max_hourly is None:
+            default_cap = cfg.default_max_hourly_usd
+            if interactive and not dry_run:
+                resolved_max_hourly = typer.prompt(
+                    "小时账单硬上限 (USD/h)",
+                    default=default_cap,
+                    type=float,
+                )
+            else:
+                resolved_max_hourly = default_cap
+
+        _require_positive_float("--max-hourly", resolved_max_hourly)
+
+        resolved_preset = gpu
+        if not resolved_preset:
+            if interactive:
+                resolved_preset = _prompt_select_preset(
+                    engine,
+                    max_hourly_usd=resolved_max_hourly,
+                    zonal=zonal,
+                    max_instances=max_instances,
+                    sidecar=is_sidecar,
+                )
+            else:
+                raise ValueError("非交互模式下必须指定 --gpu / --preset。")
+
+        budget = HourlyBudgetPolicy(
+            max_hourly_usd=resolved_max_hourly,
+            auto_sleep_minutes=auto_sleep,
+            idle_sleep_minutes=idle_sleep,
+            enforce_single_instance=(max_instances <= 1),
+            disable_zonal_redundancy=not zonal,
+        )
+
+        # Mandatory static hourly budget gate BEFORE confirmation or deployment.
+        estimate = engine.validate_hourly_budget(
+            resolved_preset,
+            budget,
+            max_instances=max_instances,
+        )
+        display_estimate = apply_sidecar_overhead(estimate) if is_sidecar else estimate
+
+        if is_sidecar and display_estimate.max_total_usd_per_hour > budget.max_hourly_usd + 1e-9:
+            suggested = [
+                p.id
+                for p in engine.list_presets()
+                if apply_sidecar_overhead(
+                    engine.estimate_cost(p.id, max_instances=1, zonal_redundancy=False)
+                ).max_total_usd_per_hour
+                <= budget.max_hourly_usd + 1e-9
+            ]
+            raise BudgetExceededError(
+                f"卡型 {resolved_preset} 叠加 Sidecar (+1 vCPU / +512 MiB) 后预计峰值 "
+                f"${display_estimate.max_total_usd_per_hour:.2f}/h 超出小时账单上限 "
+                f"${budget.max_hourly_usd:.2f}/h",
+                estimated_hourly_usd=display_estimate.max_total_usd_per_hour,
+                max_hourly_usd=budget.max_hourly_usd,
+                suggested_presets=suggested,
+            )
+
+        preset = engine.get_preset(resolved_preset)
+
+        req = DeployRequest(
+            name=resolved_name,
+            image=resolved_image,
+            preset_id=resolved_preset,
+            budget=budget,
+            runner=runner,
+            auth_mode=effective_auth,
+            model_alias=model_alias,
+            model_path=model_path,
+            mmproj_path=mmproj_path,
+            ctx_size=ctx_size,
+            n_parallel=n_parallel,
+            reasoning_effort=reasoning_effort,
+            max_instances=max_instances,
+            register_new_api=register_newapi,
+            sync_resman=sync_resman,
+            dry_run=dry_run,
+        )
+
+        if not json_output:
+            get_console().print(
+                render_deploy_plan(
+                    req,
+                    display_estimate,
+                    preset,
+                    auth_upgraded_from_bearer=auth_upgraded,
+                )
+            )
+
+        if not yes and not dry_run and not json_output:
+            confirmed = typer.confirm("确认按以上配置与小时账单上限执行部署？", default=False)
+            if not confirmed:
+                get_console().print("[yellow]已取消部署。[/yellow]")
+                raise typer.Exit(code=EXIT_ERROR)
+
+        result = engine.deploy(
+            req,
+            on_progress=_make_progress_printer(json_output=json_output),
+        )
+
+        if json_output:
+            _emit_json(result)
+            return
+
+        get_console().print(render_deploy_result(result))
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(
+            exc,
+            json_output=json_output,
+            service_name=resolved_name,
+            image=resolved_image,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 5. crgpu adopt
+# ---------------------------------------------------------------------------
+
+
+@app.command("adopt")
+def adopt_cmd(
+    name: Annotated[str, typer.Argument(help="已在线上运行的 Cloud Run 服务名。")],
+    gpu: Annotated[
+        str,
+        typer.Option("--gpu", "--preset", help="绑定的 GPU 卡型 ID（如 rtx6000-48g）。"),
+    ],
+    max_hourly: Annotated[
+        float,
+        typer.Option("--max-hourly", help="绑定的小时账单硬上限（USD/h）。"),
+    ],
+    secret_ref: Annotated[
+        str,
+        typer.Option(
+            "--secret-ref",
+            help="凭据位置引用（如 keychain://resman/api/crgpu-xxx；严禁填写明文密钥）。",
+        ),
+    ],
+    model_alias: Annotated[
+        str,
+        typer.Option("--model-alias", help="对外暴露的模型别名。"),
+    ] = "",
+    channel_id: Annotated[
+        int | None,
+        typer.Option("--channel-id", help="关联的 local-new-api 渠道 ID。"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """将已线上运行的 Cloud Run GPU 服务纳管到 crgpu 并绑定小时账单上限。"""
+    try:
+        _require_positive_float("--max-hourly", max_hourly)
+
+        engine = get_engine()
+        record = engine.adopt(
+            name,
+            preset_id=gpu,
+            max_hourly_usd=max_hourly,
+            secret_ref=secret_ref,
+            model_alias=model_alias,
+            new_api_channel_id=channel_id,
+        )
+
+        cost = None
+        try:
+            base_cost = engine.estimate_cost(
+                record.preset_id,
+                max_instances=record.max_instances,
+                zonal_redundancy=not record.budget.disable_zonal_redundancy,
+                storage_gb=record.storage_gb,
+            )
+            cost = (
+                apply_sidecar_overhead(base_cost)
+                if record.auth_mode == AuthMode.SIDECAR
+                else base_cost
+            )
+        except Exception:
+            cost = None
+
+        if json_output:
+            _emit_json({"ok": True, "record": record, "cost": cost})
+            return
+
+        get_console().print(render_adopt_result(record, cost))
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output, service_name=name)
+
+
+# ---------------------------------------------------------------------------
+# Shared Guard Loop Helper
+# ---------------------------------------------------------------------------
+
+
+def _run_guard_loop(
+    engine: CrGpuEngineProtocol,
+    *,
+    name: str | None,
+    once: bool,
+    interval: int,
+    json_output: bool,
+    jsonl_per_tick: bool = False,
+) -> None:
+    _require_positive_int("--interval", interval)
+
+    if once:
+        ticks = engine.guard_once(
+            name=name,
+            on_progress=_make_progress_printer(json_output=json_output),
+        )
+        if json_output:
+            _emit_json(ticks)
+        else:
+            get_console().print(render_guard_ticks(ticks))
+
+        if any(t.action == "sleep_failed" for t in ticks):
+            raise typer.Exit(code=EXIT_SLEEP_FAILED)
+        return
+
+    console = get_console()
+    if not json_output:
+        target = safe_markup(name or "全部纳管服务")
+        console.print(
+            f"[cyan]开始小时账单看门狗循环 ({target}，每 {interval}s 检查一次，按 Ctrl+C 退出)...[/cyan]"
+        )
+
+    try:
+        while True:
+            ticks = engine.guard_once(
+                name=name,
+                on_progress=_make_progress_printer(json_output=json_output),
+            )
+            if json_output:
+                if jsonl_per_tick:
+                    for tick in ticks:
+                        _emit_jsonl(tick)
+                else:
+                    _emit_jsonl(ticks)
+            else:
+                console.print(render_guard_ticks(ticks))
+
+            if not ticks:
+                break
+
+            # Only stop automatically when EVERY target service is explicitly confirmed
+            # SLEEPING and none failed to sleep. UNKNOWN or sleep_failed MUST keep retrying.
+            all_confirmed_sleeping = all(
+                t.state == RuntimeState.SLEEPING and t.action != "sleep_failed"
+                for t in ticks
+            )
+            if all_confirmed_sleeping:
+                if not json_output:
+                    console.print("[green]所有目标服务均已确认休眠，看门狗自动退出。[/green]")
+                break
+
+            if not json_output and any(
+                t.state == RuntimeState.UNKNOWN or t.action == "sleep_failed"
+                for t in ticks
+            ):
+                console.print(
+                    "[yellow]⚠ 检测到服务处于 UNKNOWN 或 sleep_failed 状态，将继续重试看守以确保停费。[/yellow]"
+                )
+
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        if not json_output:
+            console.print("\n[yellow]已收到中断信号，停止小时账单看门狗。[/yellow]")
+
+
+# ---------------------------------------------------------------------------
+# 6. crgpu wake
+# ---------------------------------------------------------------------------
+
+
+@app.command("wake")
+def wake_cmd(
+    name: Annotated[str, typer.Argument(help="需要拉起的托管服务名称。")],
+    timeout: Annotated[
+        int,
+        typer.Option("--timeout", help="等待 /health 就绪的超时时间（秒）。"),
+    ] = 180,
+    watch: Annotated[
+        bool,
+        typer.Option(
+            "--watch",
+            help="拉起后进入 guard 小时账单看门狗循环（配合 --json 时按 JSONL 逐行输出）。",
+        ),
+    ] = False,
+    interval: Annotated[
+        int,
+        typer.Option("--interval", help="配合 --watch 使用的看门狗轮询间隔（秒）。"),
+    ] = 30,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="输出机器可读的纯 JSON（配合 --watch 时以 JSONL 逐行输出）。",
+        ),
+    ] = False,
+) -> None:
+    """快速拉起服务（若已休眠则自动用保留的 AR Zstd 镜像重建）。"""
+    try:
+        # Validate ALL numeric parameters BEFORE invoking any cloud wake/redeploy action.
+        _require_positive_int("--timeout", timeout)
+        _require_positive_int("--interval", interval)
+
+        engine = get_engine()
+        started = time.monotonic()
+
+        if not json_output:
+            console = get_console()
+            safe_name = safe_markup(name)
+            with console.status(f"[cyan]正在拉起服务 {safe_name}（等待 /health 就绪）...[/cyan]") as status_ui:
+
+                def _wake_progress(msg: str) -> None:
+                    elapsed = time.monotonic() - started
+                    escaped_msg = safe_markup(msg)
+                    status_ui.update(f"[cyan]{escaped_msg} ({elapsed:.1f}s)[/cyan]")
+                    console.print(f"[dim]▸ [{elapsed:5.1f}s] {escaped_msg}[/dim]")
+
+                result = engine.wake(
+                    name,
+                    timeout_seconds=timeout,
+                    on_progress=_wake_progress,
+                )
+        else:
+            result = engine.wake(name, timeout_seconds=timeout, on_progress=None)
+
+        redeployed_but_not_ready = result.redeployed and not result.ready
+        billing_warning = (
+            f"实例已重建但 /health 在超时前未就绪，服务可能仍在云端运行并持续计费！"
+            f"{'即将进入 guard 继续看守小时账单，' if watch else ''}"
+            f"如需立即停费请执行 `crgpu sleep {name}`。"
+        )
+        if redeployed_but_not_ready and billing_warning not in result.warnings:
+            result.warnings = [*result.warnings, billing_warning]
+
+        if json_output:
+            if watch:
+                _emit_jsonl(result)
+            else:
+                _emit_json(result)
+        else:
+            console = get_console()
+            console.print(render_wake_result(result))
+            if redeployed_but_not_ready:
+                console.print(
+                    Panel(
+                        Text(billing_warning, style="bold yellow"),
+                        title="⚠ 计费风险告警",
+                        border_style="red",
+                        expand=False,
+                    )
+                )
+            elif not result.ready:
+                console.print(
+                    f"[yellow]提示：如服务仍在运行且需立即止损停费，可执行 `crgpu sleep {safe_markup(name)}`。[/yellow]"
+                )
+
+        if watch and (result.ready or redeployed_but_not_ready):
+            _run_guard_loop(
+                engine,
+                name=name,
+                once=False,
+                interval=interval,
+                json_output=json_output,
+                jsonl_per_tick=json_output,
+            )
+
+        if not result.ready:
+            raise typer.Exit(code=EXIT_ERROR)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(
+            exc,
+            json_output=json_output,
+            jsonl_output=json_output and watch,
+            service_name=name,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 7. crgpu sleep
+# ---------------------------------------------------------------------------
+
+
+@app.command("sleep")
+def sleep_cmd(
+    name: Annotated[str, typer.Argument(help="需要立即休眠停费的服务名称。")],
+    disable_channel: Annotated[
+        bool,
+        typer.Option("--disable-channel", help="同时禁用 local-new-api 中关联的渠道。"),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="跳过确认直接休眠。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """立刻删除 Cloud Run 实例停计 GPU 费（保留 AR 镜像与 Keychain 密钥）。"""
+    try:
+        if not yes and not json_output:
+            confirmed = typer.confirm(
+                f"确认立即休眠 '{name}'（删除 Cloud Run 实例停计 GPU 费，保留 AR 镜像与 Keychain 凭据）？",
+                default=True,
+            )
+            if not confirmed:
+                get_console().print("[yellow]已取消休眠。[/yellow]")
+                raise typer.Exit(code=EXIT_ERROR)
+
+        engine = get_engine()
+        result = engine.sleep(
+            name,
+            disable_new_api_channel=disable_channel,
+            on_progress=_make_progress_printer(json_output=json_output),
+        )
+
+        if json_output:
+            _emit_json(result)
+            return
+
+        get_console().print(render_sleep_result(result))
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output, service_name=name)
+
+
+# ---------------------------------------------------------------------------
+# 8. crgpu guard
+# ---------------------------------------------------------------------------
+
+
+@app.command("guard")
+def guard_cmd(
+    name: Annotated[
+        str | None,
+        typer.Argument(help="可选服务名称；留空时看守全部已纳管服务。"),
+    ] = None,
+    once: Annotated[
+        bool,
+        typer.Option("--once", help="仅执行单次检查并退出（适合 cron / launchd；含 sleep_failed 时非零退出）。"),
+    ] = False,
+    interval: Annotated[
+        int,
+        typer.Option("--interval", help="循环模式下的检查间隔（秒，必须 >= 1）。"),
+    ] = 30,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="输出纯 JSON（--once 为单文档 JSON；连续模式为每轮一行紧凑 JSONL）。",
+        ),
+    ] = False,
+) -> None:
+    """运行小时账单与自动休眠看门狗：基于会话时长 (auto_sleep_minutes) 与估算累计费用 (max_hourly_usd，受轮询间隔粒度影响) 触发自动休眠。"""
+    try:
+        _require_positive_int("--interval", interval)
+        engine = get_engine()
+        _run_guard_loop(
+            engine,
+            name=name,
+            once=once,
+            interval=interval,
+            json_output=json_output,
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(
+            exc,
+            json_output=json_output,
+            jsonl_output=json_output and not once,
+            service_name=name or "",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 9. crgpu status
+# ---------------------------------------------------------------------------
+
+
+@app.command("status")
+def status_cmd(
+    name: Annotated[
+        str | None,
+        typer.Argument(help="可选服务名称；留空时展示全部已纳管服务。"),
+    ] = None,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="仅读取本地状态记录，不访问云端实时刷新。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """查看服务运行状态、会话已消费 vs 小时上限、AR 存储月费与端点。"""
+    try:
+        engine = get_engine()
+        statuses = engine.status(name=name, refresh_live=not offline)
+
+        if json_output:
+            payload = engine.format_status_dict(statuses)
+            _emit_json(payload)
+            return
+
+        get_console().print(render_status_table(statuses))
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output, service_name=name or "")
+
+
+# ---------------------------------------------------------------------------
+# 10. crgpu test
+# ---------------------------------------------------------------------------
+
+
+@app.command("test")
+def test_cmd(
+    name: Annotated[str, typer.Argument(help="待测试的托管服务名称。")],
+    prompt: Annotated[
+        str,
+        typer.Option("--prompt", help="端到端对话验证提示词。"),
+    ] = "只回复 OK 两个字母。",
+    max_tokens: Annotated[
+        int,
+        typer.Option("--max-tokens", help="推理测试最大生成 token 数。"),
+    ] = 64,
+    via_newapi: Annotated[
+        bool,
+        typer.Option("--via-newapi", help="通过 local-new-api 网关链路执行测试。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """执行端到端 /health、未鉴权 401 防护（IAM 模式自动跳过）、/v1/models 与对话测速验证。"""
+    try:
+        _require_positive_int("--max-tokens", max_tokens)
+
+        engine = get_engine()
+        record = engine.get_service(name)
+        result = engine.test_service(
+            name,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            via_new_api=via_newapi,
+        )
+
+        is_iam = record.auth_mode == AuthMode.IAM
+        auth_check_ok = True if is_iam else result.unauth_rejected_401
+        all_ok = (
+            result.health_ok
+            and auth_check_ok
+            and result.models_ok
+            and result.chat_ok
+            and not result.error
+        )
+
+        if json_output:
+            payload = asdict(result)
+            payload["auth_mode"] = record.auth_mode.value
+            payload["unauth_check_applicable"] = not is_iam
+            payload["passed"] = all_ok
+            _emit_json(payload)
+        else:
+            get_console().print(render_test_result(result, auth_mode=record.auth_mode))
+
+        if not all_ok:
+            raise typer.Exit(code=EXIT_ERROR)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output, service_name=name)
