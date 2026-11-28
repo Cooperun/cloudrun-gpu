@@ -65,7 +65,7 @@ _SENSITIVE_ENV_KEYWORDS = ("KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CREDENTIAL
 _BUILD_OK_STATUSES = {"SUCCESS", "DRY_RUN"}
 
 _AUTH_HEADER_RE = re.compile(
-    r"((?:Authorization\s*:\s*)?(?:Bearer|Basic)\s+)[^\s\"',;]+",
+    r"((?:Authorization\s*:\s*)?(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}",
     re.IGNORECASE,
 )
 

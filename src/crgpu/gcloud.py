@@ -391,7 +391,18 @@ class Gcloud:
             stderr = result.stderr.strip()
             if missing_ok and _MISSING.search(stderr):
                 return None
-            details = "" if sensitive else stderr
+            if sensitive:
+                # Preserve only safe GCP ERROR summary lines (never echoing stdin manifest values).
+                safe_lines = [
+                    line.strip()
+                    for line in stderr.splitlines()
+                    if line.strip().startswith("ERROR:")
+                    and not (data and len(data.strip()) >= 8 and data.strip() in line)
+                    and not any(tok in line for tok in ("LLAMA_API_KEY", "VLLM_API_KEY", "SGLANG_API_KEY", PROXY_KEY_ENV, "Bearer "))
+                ]
+                details = " ".join(safe_lines)
+            else:
+                details = stderr
             message = f"{operation} failed" + (f". {details}" if details else ".")
             raise GcloudError(message, returncode=result.returncode, stderr=details)
         return result.stdout
