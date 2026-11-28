@@ -280,12 +280,67 @@ crgpu test qwen38-27b --via-newapi
 
 ---
 
+## 实测耗时与基准参考（Real-World Benchmarks）
+
+以下全部为在 GCP `us-central1` 使用 `0.5 × NVIDIA RTX Pro 6000 Blackwell (MIG 2g.48gb, 48 GB VRAM · 10 vCPU · 40 GiB RAM · $1.59/h)` 实机跑出的真实数据（使用 `crgpu` 全链路 CLI）。
+
+### 1. 全流程耗时对比（首次从零上线 vs 后续日常使用）
+
+| 阶段 | 轻量多模态：`Gemma-3-4B-IT` (Q6_K 3.19 GB + mmproj 851 MB，AR 6.7 GB) | 大杯多模态：`Qwen3.8-27B-Abliterated` (UD-Q6_K_XL 24.8 GB + mmproj 931 MB，AR 28.4 GB) | 费用说明 |
+| :--- | :---: | :---: | :--- |
+| **1. `crgpu build`（一次性，Cloud Build `E2_HIGHCPU_8`）** | **3m 42s** | **12m 15s** | `$0.058` / `$0.19`（一次性） |
+| **2. 首次 `crgpu deploy`（含新镜像首次流式索引 + GPU 调度）** | **2m 28s** | **~4m 50s** | 仅首次新 digest 建索引 |
+| **3. 容器内加载进显存（Zstd Image Streaming）** | **5.2 秒**（第 1 次 `/health` 探针即过） | **26.7 秒**（第 4 次 `/health` 探针过） | ~1 GB/s 宿主机流式读取 |
+| **4. 端到端 `crgpu test`（`/health` + 401 + `/v1/models` + 对话）** | **~7 秒** | **~10 秒** | — |
+| **5. `crgpu sleep`（删服务立刻停表）** | **~5–10 秒** | **~5–10 秒** | 省下约 10–15 分钟空闲尾费（~$0.27–$0.40） |
+| **首次全流程总计（`build` → `deploy` → `test`）** | **~6.5 分钟** | **~17.5 分钟** | 之后复用 AR 镜像，无需再 `build` |
+
+### 2. 挂起后再拉起耗时对比（两种模式）
+
+| 挂起模式 | 挂起方式与空闲费用 | 再次拉起方式 | 实测 / 预期拉起耗时 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **自动缩容（`IDLE_ZERO`）** | 无请求约 **10–15 分钟**后 Cloud Run 自动关停容器（实测 `10m 47s` 自动退出），缩容后算力 `$0/s` | 任意 OpenAI API 请求或 `crgpu wake` 自动唤醒 | 容器加载 **5.2s（4B）/ 26.7s（27B）** + GPU 调度约 10–25s → 合计约 **15–30s（4B）/ 40–55s（27B）** | 高频随手用，希望直接发请求就能自动唤醒 |
+| **主动休眠（`crgpu sleep` → `SLEEPING`）** | 5–10 秒内删除 Cloud Run Service 立刻停表（省掉 10–15 分钟空闲尾费），保留 AR 镜像与 Keychain Key | `crgpu wake <name>` 自动复用已索引 AR 镜像重建服务并轮询 `/health` | 含 Service/Revision 重建 + GPU 调度 + 模型加载 → 约 **1–2.5 分钟** | 偶尔重度使用，用完立刻省掉空闲尾费 |
+
+### 3. 真实推理性能与输出样例
+
+| 指标 | `Gemma-3-4B-IT` (Q6_K + mmproj) | `Qwen3.8-27B-Abliterated` (UD-Q6_K_XL + mmproj) |
+| :--- | :---: | :---: |
+| **显存占用** | ~6.5 GiB / 48 GiB | ~28.0 GiB / 48 GiB（66/66 全层进 GPU + 64K KV） |
+| **直连生成吞吐** | **168.4 tok/s**（延迟 `675 ms`） | **29.4 tok/s**（TTFT `1.25s`） |
+| **经 `local-new-api` 网关** | **154.7 tok/s**（`1.55s` 返回 `OK`） | **29.1 tok/s**（关思考 `1.63–1.74s` 直出） |
+| **12K 长上下文 Prefill** | — | **2,026.9 tok/s**（12,269 tokens 6.0s 灌入，大海捞针 100% 召回） |
+| **多模态识图（`mmproj`）** | **1.11s** 准确识别红/蓝/绿三色与图中文字 `48GB OK` | **9.22s** 准确识别左红圆/中蓝方/右绿长方形与 `48GB OK` |
+| **静态月存储费（AR）** | ~$0.62 / 月（6.7 GB） | ~$2.79 / 月（28.4 GB） |
+
+#### `crgpu test --via-newapi` 实测输出样例
+
+```text
+╭──────────────── ✅ 端到端验证报告 · gemma3-4b-test ─────────────────╮
+│ 目标端点             https://gemma3-4b-test-<hash>-uc.a.run.app     │
+│ 1. /health 健康检查  ✅ PASS · 436 ms                               │
+│ 2. 未鉴权 401 防护   ✅ PASS · 无 Token 请求已被 401 拦截           │
+│ 3. /v1/models 列表   ✅ PASS · 模型列表可访问                       │
+│ 4. 对话推理测速      ✅ PASS · 延迟 1552 ms · 吞吐 154.7 tok/s      │
+│ 回复预览             OK                                             │
+╰─────────────────────────────────────────────────────────────────────╯
+```
+
+#### 实测避坑贴士
+- **思考档位控制**：像 `Qwen3.8` 这类内置 `reasoning_effort=xhigh` 的推理模型，客户端如设置了较小的 `max_tokens`（如 `512`/`1024`），思考过程可能耗尽额度导致正文为空；建议部署时通过 `--reasoning-effort low` 或调用时传 `"reasoning_effort": "none"`（快速直出）/ `"low"`（配合 `max_tokens >= 2048`）。
+- **区域 GPU 配额**：新 GCP 项目在 `us-central1` 默认可能仅开放部分 GPU 配额（如已开通 `nvidia-rtx-pro-6000` 非冗余配额而 `nvidia-l4` 需先申请）；若部署遇配额拦截，`crgpu` 会直接透出脱敏后的 GCP `ERROR:` 原因供定位。
+
+---
+
 ## 开发与测试
 
 ```bash
-# 运行 CLI 与 UI 自动化测试（使用内存版 FakeEngine，无需联网或 GCP 凭据）
-uv run pytest tests/test_cli.py
+# 运行全量自动化测试（全 mock，无需联网或 GCP 凭据，当前 124 项用例）
+uv run pytest -v
+
+# 带覆盖率统计
+uv run pytest --cov=crgpu --cov-report=term-missing
 
 # 语法检查
-uv run python -m py_compile src/crgpu/ui.py src/crgpu/cli.py
+uv run python -m py_compile src/crgpu/*.py
 ```
