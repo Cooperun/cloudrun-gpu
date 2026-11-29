@@ -9,9 +9,12 @@ GCP Cloud Run GPU 无服务器大模型生命周期管理 CLI 与全屏 TUI 控�
 ## 核心特性（v0.2）
 
 - **全屏分栏 TUI (`crgpu` / `crgpu ui`)**：基于 [`Textual`](https://textual.textualize.io/) 构建（参考 `k9s` / `posting` / `harlequin` 交互范式），彻底告别线性列表问答：
-  - `1 · Services`：顶部 KPI 状态条 + 左侧可 `Space` 多选勾选的服务表格 + 右侧实时详情与性能预测 + 底部异步操作日志，支持 `w` 唤醒 / `s` 批量休眠 / `t` 测速 / `g` 看守 / `r` 刷新。
-  - `2 · Deploy Studio`：单屏双栏工作台——左侧 7 类开源 GGUF 分类切换与 `/` 实时 HuggingFace 搜索 + 量化体积自动解析，右侧单选 GPU 卡型与小时预算，**每移动一行实时刷新显存占用条、预测 `tok/s` 与冷启耗时**，超预算/超配额直接禁用部署按钮。
+  - `1 · Services`：顶部 KPI 状态条 + 左侧可 `Space` 多选勾选的服务表格 + 右侧实时详情、性能预测与**默认折叠的调用/测试样例**（操作按钮常驻置底不遮挡）+ 底部全局异步日志，支持 `w` 唤醒 / `s` 批量休眠 / `t` 测速 / `g` 看守 / `r` 刷新。
+  - `2 · Deploy Studio`：单屏双栏工作台——左侧 7 类开源 GGUF 分类切换与 `/` 实时 HuggingFace 搜索 + 量化体积自动解析（自动剔除扩散模型、辅助 `imatrix`/`draft`/`patch` 及定制 fork 格式），右侧单选 GPU 卡型（自动标注实时 `✓有配额 / ✗无配额`）与小时预算，**每移动一行实时刷新显存占用条、预测 `tok/s` 与冷启耗时**，超预算/OOM/无配额直接前置拦截或一键跳转配额申请。
   - `3 · Budget & Perf`：跨 GPU 卡型预算、显存适配度、生成/Prefill 吞吐与 Zstd 冷启对比矩阵。
+- **构建前 `<1s` GGUF 二进制头与权限预检**：提交 Cloud Build 前自动校验 Gated 仓库权限（401/403 引导一键网页 Agree）并仅拉取文件头 128 KB 解析 GGUF v2/v3 元数据，拦截残缺草稿头、差量补丁与多分片文件；若 Cloud Run 启动失败，自动拉取容器尾日志（脱敏）并给出 `SIGSEGV` / `OOM` / 内存配额冷却诊断。
+- **GCP 配额直查与一键申请 (`crgpu quota`)**：直接通过官方 Cloud Quotas v1 REST API 查看当前区域 GPU 与内存配额及审批进度，支持 CLI（`crgpu quota request l4-24g` / `memory`）与 TUI 弹窗（快捷键 `k`）直接提交提额申请。
+- **零明文调用样例自动输出**：`deploy` / `wake` / `test` 成功后自动输出 `crgpu test`、OpenAI 兼容接入参数与动态读取 Keychain 的 `curl` 调用样例，全程不打印明文密钥。
 - **物理校准的部署性能与显存预测 (`crgpu predict`)**：基于 GPU 官方显存带宽（L4 300 GB/s · 0.5× RTX Pro 6000 ~799 GB/s · 1× RTX Pro 6000 1,597 GB/s）、MoE 活跃参数检测与 `us-central1` 实机基准校准，部署前即可预判是否 OOM、预计生成速度（`tok/s`）、Prefill 速度与 Zstd 冷启动耗时（±15% 误差）。
 - **小时账单双层硬防护**：部署前静态拦截（超预算直接 `BudgetExceededError` 退出码 `2`）+ 运行时看门狗（`crgpu guard` / `crgpu wake --watch`）自动删服停表。
 - **零定制耦合 · 通用生命周期 Hook**：不强绑定任何私有网关或台账系统；通过标准 `post_deploy_hook` / `post_wake_hook` / `post_sleep_hook` 将服务 URL、模型别名与凭据引用（不含明文 Key）以 `CRGPU_*` 环境变量传递给任意外部脚本（LiteLLM / Open WebUI / New API / Slack / 飞书 / 资产台账等），同时保留可选的 `gateway_type = "new-api"` 适配器。
@@ -111,6 +114,7 @@ uv run crgpu
 | `/` | 任意页面直接跳到 `Deploy Studio` 搜索框，实时搜索 HuggingFace GGUF 仓库 |
 | `c` | 打开 **Google Cloud 鉴权与初始化引导**（检查登录/结算/API/AR、浏览器 OAuth 登录、一键建仓库） |
 | `h` | 打开 **HuggingFace 登录授权弹窗**（配置 Read Token 解锁带 `🔒` 标记的 Gated 模型） |
+| `k` | 打开 **GCP 配额申请弹窗**（直接调 Cloud Quotas v1 API 申请 GPU/内存配额，或一键切换可用卡型） |
 | `q` | 退出控制台（在输入框打字时自动屏蔽，不会误触退出） |
 
 ---
@@ -168,6 +172,12 @@ crgpu init \
   --memory-quota 40 \
   --post-deploy-hook "./examples/hooks/post-deploy-example.sh" \
   --yes
+
+# 查看当前区域 GPU & 内存配额，或直接通过 Cloud Quotas v1 API 申请提额
+crgpu quota
+crgpu quota request l4-24g --value 3 --dry-run   # 先预演请求体
+crgpu quota request l4-24g --value 3             # 正式申请 L4 非冗余配额
+crgpu quota request memory --value 80            # 申请区域内存配额至 80 GiB
 ```
 
 ### 2. 浏览/搜索开源模型、配置 HF 登录与查看卡型价格 (`catalog` / `search` / `hf-login` / `presets`)
@@ -339,7 +349,7 @@ Hook 以 `shlex.split` 安全参数列表执行（禁用 `shell=True`），仅�
 ## 开发与测试
 
 ```bash
-# 运行全量自动化测试（全 mock，含 Textual Pilot TUI 交互测试，126 项用例）
+# 运行全量自动化测试（全 mock，含 Textual Pilot TUI 交互测试，145 项用例）
 uv run pytest -v
 
 # 带覆盖率统计

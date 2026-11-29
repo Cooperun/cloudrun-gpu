@@ -81,4 +81,13 @@ crgpu
 只要你的终端已设置 `HTTPS_PROXY`（如 `http://127.0.0.1:7890`），`crgpu setup` 会自动探测并写入 `~/.config/crgpu/config.toml`；也可以随时通过 `crgpu init --proxy http://127.0.0.1:7890 --yes` 手动更新。
 
 ### Q4：怎么随时检查环境哪里没配好？
-运行 **`crgpu doctor`**（或在 TUI 里按 **`c`**），7 项状态和对应修复命令一目了然。
+运行 **`crgpu doctor`**（或在 TUI 里按 **`c`**），8 项状态（含实时 Cloud Run GPU 配额）和对应修复命令一目了然。
+
+### Q5：遇到某张显卡配额为 0（如 `l4-24g`）或区域内存上限不够怎么办？
+无需手动去 GCP 网页翻配额表，直接在命令行申请即可（自动走 Google Cloud Quotas v1 API）：
+```bash
+crgpu quota                             # 查看当前区域 GPU / 内存配额与审批状态
+crgpu quota request l4-24g --value 3    # 申请 3 张 NVIDIA L4 非冗余配额
+crgpu quota request memory --value 80   # 将区域总内存从 40 GiB 申请提到 80 GiB
+```
+在全屏 TUI 里遇到无配额拦截时，按钮也会自动变为 **`申请该卡配额`**（或随时按 **`k`**），弹窗里可直接提交 API 申请或一键切换到当前已有配额的卡型。
