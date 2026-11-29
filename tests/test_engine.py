@@ -566,3 +566,59 @@ def test_fetch_gpu_quotas_and_block_zero_quota_preset(setup):
     assert ok_48 is True
     ok_48_zonal, _ = engine.check_gpu_quota_for_preset("rtx6000-48g", zonal_redundancy=True, quotas=quotas)
     assert ok_48_zonal is False
+
+
+def test_build_preflight_blocks_draft_filename_and_bad_gguf_header_before_cloud_build(setup):
+    import struct
+
+    engine, gcloud, _, _, _, _, http, _ = setup
+    # 1. Static filename rejection (0 HTTP calls, 0 Cloud Build calls)
+    req_aux = BuildRequest(name="bad-draft", hf_repo="org/Demo-GGUF", gguf_file="Demo-MTP-draft.gguf")
+    with pytest.raises(CrGpuError, match="非独立模型权重"):
+        engine.build_image(req_aux)
+    gcloud.submit_build.assert_not_called()
+
+    # 2. Fork-only quantization rejection
+    req_fork = BuildRequest(name="bad-fork", hf_repo="org/Demo-GGUF", gguf_file="Demo-NariQ-2.0bpw.gguf")
+    with pytest.raises(CrGpuError, match="NariQ"):
+        engine.build_image(req_fork)
+    gcloud.submit_build.assert_not_called()
+
+    # 3. Binary GGUF header inspection catches disguised draft head (HEAD 200 -> Range 206 with 34 tensors / 49 blocks)
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, 34, 3)
+    for k, v in [("general.type", "model"), ("general.architecture", "qwen4exp"), ("qwen4exp.block_count", 49)]:
+        kb = k.encode("utf-8")
+        buf += struct.pack("<Q", len(kb)) + kb
+        if isinstance(v, str):
+            vb = v.encode("utf-8")
+            buf += struct.pack("<IQ", 8, len(vb)) + vb
+        else:
+            buf += struct.pack("<II", 4, v)
+    http.side_effect = [
+        httpx.Response(200),
+        httpx.Response(206, content=bytes(buf)),
+    ]
+    req_sneaky = BuildRequest(name="sneaky-draft", hf_repo="org/Demo-GGUF", gguf_file="Demo-Q8_0.gguf")
+    with pytest.raises(CrGpuError, match="signal 11"):
+        engine.build_image(req_sneaky)
+    gcloud.submit_build.assert_not_called()
+
+
+def test_deploy_failure_surfaces_cloud_run_crash_logs_and_redacts_secret(setup):
+    engine, gcloud, _, _, _, _, _, _ = setup
+    gcloud.replace_service.side_effect = GcloudError(
+        "gcloud run services failed. ERROR: The user-provided container failed the configured startup probe checks."
+    )
+    gcloud.recent_service_logs.return_value = [
+        f"api_key={MOCK_KEY}",
+        "0.01.588.423 I srv    load_model: loading model '/models/model.gguf'",
+        "[WARNING] Container terminated on signal 11.",
+    ]
+    with pytest.raises(GcloudError) as exc:
+        engine.deploy(request())
+    msg = str(exc.value)
+    assert "Container terminated on signal 11." in msg
+    assert "SIGSEGV" in msg
+    assert MOCK_KEY not in msg
+    assert REDACTED in msg

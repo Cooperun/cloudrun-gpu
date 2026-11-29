@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import struct
+
 import httpx
 import pytest
 
@@ -11,6 +13,10 @@ from crgpu.hf_catalog import (
     estimate_vram_and_gpu,
     extract_quant_label,
     infer_category,
+    is_auxiliary_gguf,
+    is_fork_only_gguf,
+    parse_gguf_header,
+    validate_gguf_header,
 )
 
 
@@ -161,3 +167,108 @@ def test_inspect_repo_ggufs_excludes_imatrix_and_vocab_while_keeping_imatrix_qua
     cat2 = HuggingFaceCatalog(client_factory=_mock_client_factory(handler2))
     w2, _ = cat2.inspect_repo_ggufs("org/Imatrix-Quant-GGUF")
     assert [w.path for w in w2] == ["Qwen3-14B-Q4_K_M-imatrix.gguf"]
+
+
+def test_auxiliary_and_fork_only_gguf_filtering_real_world_patterns():
+    # Must exclude standalone draft heads, dspark, delta patches, engram, and non-quant imatrix files
+    for bad in [
+        "Qwen3.8-Flash-Next-Uncensored-MTP-draft.gguf",
+        "mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+        "mtp-RVN.gguf",
+        "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "dspark-Inkling-2-Mini-BF16.gguf",
+        "LingSante-3.1-air-VL-imatrix.gguf",
+        "Cyber-Tiel-Coder-35B-A3B.imatrix.gguf",
+        "unsloth/patch-UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-patch.gguf",
+        "patch-unsloth/patch-unsloth-all/Huihui-Qwen3.8-Flash-Next-abliterated-patch-all.gguf",
+        "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf",
+    ]:
+        assert is_auxiliary_gguf(bad) is True, f"expected auxiliary: {bad}"
+
+    # Must KEEP real full models that bundle MTP layers or imatrix quantization
+    for good in [
+        "Cyber-Tiel-Coder-35B-A3B-MTP-UD-Q6_K_XL.gguf",
+        "RVN-Q6_K-mtp.gguf",
+        "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+        "Qwen3-14B-Q4_K_M-imatrix.gguf",
+        "Inkling-2-Mini-abliterated-Mix-12G.gguf",
+    ]:
+        assert is_auxiliary_gguf(good) is False, f"expected runnable: {good}"
+        assert is_fork_only_gguf(good) == ""
+
+    # Fork-only quants rejected by stock llama.cpp
+    assert is_fork_only_gguf("Ternary-Bonsai-2.5-27B-PTQ1_0.gguf")
+    assert is_fork_only_gguf("Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf")
+    assert is_fork_only_gguf("Qwen3.8-27B-NariQ-2.0bpw.gguf")
+
+
+def test_search_models_excludes_non_llm_diffusion_and_video_pipelines():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"id": "chatrlabs/Qwen-Image-2.1", "pipeline_tag": "text-to-image", "library_name": "diffusers", "tags": ["gguf", "diffusers"]},
+                {"id": "QuantStack/Wan2.2-I2V-A14B-GGUF", "pipeline_tag": "image-to-video", "library_name": "gguf", "tags": ["gguf", "image-to-video"]},
+                {"id": "unsloth/Qwen3-14B-GGUF", "pipeline_tag": "text-generation", "library_name": "transformers", "tags": ["gguf", "text-generation"]},
+                {"id": "unsloth/Inkling-2-Mini-GGUF", "pipeline_tag": "image-text-to-text", "tags": ["gguf", "image-text-to-text"]},
+            ],
+        )
+
+    cat = HuggingFaceCatalog(client_factory=_mock_client_factory(handler))
+    models = cat.search_models("", limit=10)
+    assert [m.repo_id for m in models] == ["unsloth/Qwen3-14B-GGUF", "unsloth/Inkling-2-Mini-GGUF"]
+
+
+def _build_fake_gguf_header(tensor_count: int, kvs: dict[str, str | int]) -> bytes:
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, tensor_count, len(kvs))
+    for k, v in kvs.items():
+        kb = k.encode("utf-8")
+        buf += struct.pack("<Q", len(kb)) + kb
+        if isinstance(v, str):
+            vb = v.encode("utf-8")
+            buf += struct.pack("<IQ", 8, len(vb)) + vb
+        else:
+            buf += struct.pack("<II", 4, v)
+    return bytes(buf)
+
+
+def test_parse_and_validate_gguf_header_catches_draft_imatrix_split_patch_and_diffusion():
+    # Valid standalone LLM
+    valid_bytes = _build_fake_gguf_header(866, {"general.type": "model", "general.architecture": "qwen35", "qwen35.block_count": 65})
+    ok, reason = validate_gguf_header(parse_gguf_header(valid_bytes), filename="model.gguf")
+    assert ok is True and reason == ""
+
+    # MTP draft head: 49 blocks declared, only 34 tensors -> signal 11 trap!
+    draft_bytes = _build_fake_gguf_header(34, {"general.type": "model", "general.architecture": "qwen4exp", "qwen4exp.block_count": 49})
+    ok, reason = validate_gguf_header(parse_gguf_header(draft_bytes), filename="MTP-draft.gguf")
+    assert ok is False and "signal 11" in reason
+
+    # imatrix calibration file
+    imatrix_bytes = _build_fake_gguf_header(2340, {"general.type": "imatrix"})
+    ok, reason = validate_gguf_header(parse_gguf_header(imatrix_bytes), filename="weird.gguf")
+    assert ok is False and "imatrix" in reason
+
+    # Unnamed split shard (split.count > 1)
+    split_bytes = _build_fake_gguf_header(1, {"split.count": 6})
+    ok, reason = validate_gguf_header(parse_gguf_header(split_bytes), filename="engram.gguf")
+    assert ok is False and "分片" in reason
+
+    # DSpark draft architecture
+    dflash_bytes = _build_fake_gguf_header(58, {"general.type": "model", "general.architecture": "dflash", "dflash.block_count": 3})
+    ok, reason = validate_gguf_header(parse_gguf_header(dflash_bytes), filename="spark.gguf")
+    assert ok is False and "dflash" in reason
+
+    # Diffusion video model
+    wan_bytes = _build_fake_gguf_header(1095, {"general.architecture": "wan"})
+    ok, reason = validate_gguf_header(parse_gguf_header(wan_bytes), filename="wan.gguf")
+    assert ok is False and "wan" in reason
+
+    # Delta patch without general.architecture
+    patch_bytes = _build_fake_gguf_header(276, {"general.name": "delta"})
+    ok, reason = validate_gguf_header(parse_gguf_header(patch_bytes), filename="delta.gguf")
+    assert ok is False and "general.architecture" in reason
+
+    # Git-LFS pointer text instead of binary
+    ok, reason = validate_gguf_header(parse_gguf_header(b"version https://git-lfs.github.com/spec/v1\noid sha256:abc"))
+    assert ok is False and "Git-LFS" in reason

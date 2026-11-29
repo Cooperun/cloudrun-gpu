@@ -1170,7 +1170,7 @@ class CrGpuApp(App[None]):
         self._mmprojs = mmprojs
         mm_note = f" · 检测到 {mmprojs[0].path}" if mmprojs else ""
         if not weights:
-            self.query_one("#quants-box", Vertical).border_title = "② 无单文件 GGUF（仅含分片目录或 imatrix 校准文件）"
+            self.query_one("#quants-box", Vertical).border_title = "② 无可单文件运行的标准 GGUF（仅含分片/草稿头/补丁/定制fork格式）"
         else:
             self.query_one("#quants-box", Vertical).border_title = f"② 量化档位 ({len(weights)} 个{mm_note})"
         self.query_one("#chk-mmproj", Checkbox).value = bool(mmprojs)
@@ -1298,7 +1298,9 @@ class CrGpuApp(App[None]):
         elif gpu_quota_err:
             blocked = gpu_quota_err
         elif no_single_gguf:
-            blocked = "该仓库无单文件 GGUF（仅含多分片目录或 imatrix 文件，请换单文件 GGUF 仓库）"
+            blocked = "该仓库无单文件标准 GGUF（仅含多分片超大权重 / draft 辅助头 / imatrix / patch / 定制 fork 量化，请换标准单文件仓库）"
+        elif pred.vram_fit == "oom":
+            blocked = f"显存不足 OOM（预估 {pred.vram_total_gib:.1f} GiB > {pred.vram_capacity_gib:.0f} GiB，请换更低量化或更大显存 GPU）"
         self._deploy_blocked_reason = blocked
 
         card = self.query_one("#telemetry-card", Static)

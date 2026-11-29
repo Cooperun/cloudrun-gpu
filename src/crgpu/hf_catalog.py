@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -173,20 +174,211 @@ CURATED_PRESETS: list[CatalogModel] = [
 
 
 _QUANT_PATTERN = re.compile(
-    r"(UD-[A-Z0-9_]+|IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|BF16|F16|F32)",
+    r"(UD-[A-Z0-9_]+|IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|MXFP4_MOE|Mix-\d+G|BF16|FP16|F16|F32)",
     re.IGNORECASE,
 )
 _SPLIT_PATTERN = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
-_AUX_GGUF_RE = re.compile(
-    r"(?:^imatrix|(?:^|[_.-])(?:vocab|tokenizer|adapter|lora)(?:[_.-]|\.gguf$))",
+_AUX_GGUF_BASE_RE = re.compile(
+    r"(?:^(?:imatrix|mtp|dspark|dflash|eagle|medusa)(?:[_.-]|\.gguf$)"
+    r"|(?:^|[_.-])(?:vocab|tokenizer|adapter|lora|draft|engram)(?:[_.-]|\.gguf$))",
     re.IGNORECASE,
 )
+_IMATRIX_SUFFIX_RE = re.compile(r"[_.-]imatrix\.gguf$", re.IGNORECASE)
+_PATCH_GGUF_PATH_RE = re.compile(r"(?:^|[/_.-])patch(?:[/_.-]|\.gguf$)", re.IGNORECASE)
+_FORK_ONLY_QUANT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?:^|[_.-])(?:PTQ1_0|PQ2_0)(?:[_.-]|\.gguf$)", re.IGNORECASE),
+        "PrismML 定制 llama.cpp fork 专用格式 (PTQ1_0/PQ2_0)，官方 llama.cpp 镜像不支持（同仓库 Q2_0 支持官方镜像）",
+    ),
+    (
+        re.compile(r"(?:^|[_.-])NariQ(?:[_.-]|\.gguf$)", re.IGNORECASE),
+        "NariQ 定制 llama.cpp fork (nari-llama.cpp) 专用格式，官方 llama.cpp 镜像不支持",
+    ),
+)
+_NON_LLM_PIPELINES: frozenset[str] = frozenset({
+    "text-to-image",
+    "image-to-image",
+    "image-to-video",
+    "text-to-video",
+    "video-to-video",
+    "text-to-audio",
+    "text-to-speech",
+    "automatic-speech-recognition",
+    "audio-to-audio",
+    "image-classification",
+    "object-detection",
+    "depth-estimation",
+    "feature-extraction",
+})
+_NON_LLM_GGUF_ARCHS: frozenset[str] = frozenset({
+    "dflash",
+    "clip",
+    "wan",
+    "flux",
+    "sdxl",
+    "sd3",
+    "cosmos",
+    "chroma",
+    "ltxv",
+    "hunyuan_video",
+    "lumina2",
+    "hidream",
+})
+_NON_LLM_GGUF_ARCH_PREFIXES: tuple[str, ...] = ("qwen_image", "stable_diffusion", "diffusion", "sd_", "wan_")
 
 
 def is_auxiliary_gguf(path: str) -> bool:
-    """Return True for non-runnable calibration/vocab/adapter GGUF files like `imatrix.gguf`."""
+    """Return True for non-standalone GGUF files (imatrix, draft/MTP/dspark heads, patches, adapters, engram)."""
+    clean = path.strip()
+    if not clean:
+        return False
+    base = clean.rsplit("/", 1)[-1]
+    if _AUX_GGUF_BASE_RE.search(base):
+        return True
+    if _IMATRIX_SUFFIX_RE.search(base) and not _QUANT_PATTERN.search(base):
+        return True
+    if _PATCH_GGUF_PATH_RE.search(clean):
+        return True
+    return False
+
+
+def is_fork_only_gguf(path: str) -> str:
+    """Return an incompatibility reason if `path` uses a custom llama.cpp fork quantization format."""
     base = path.rsplit("/", 1)[-1]
-    return bool(_AUX_GGUF_RE.search(base))
+    for pattern, reason in _FORK_ONLY_QUANT_PATTERNS:
+        if pattern.search(base):
+            return reason
+    return ""
+
+
+def parse_gguf_header(data: bytes) -> dict[str, Any]:
+    """Parse GGUF v2/v3 binary header metadata from the leading bytes (typically 64-128 KB)."""
+    if len(data) < 24:
+        return {"error": "数据长度不足 24 字节，不是有效 GGUF 文件"}
+    if data[:4] != b"GGUF":
+        if data.startswith(b"version https://git-lfs.github.com/spec"):
+            return {"error": "文件是 Git-LFS 指针文本而非实际二进制权重"}
+        return {"error": f"文件头魔数不是 GGUF（实际为 {data[:4]!r}）"}
+    version, tensor_count, kv_count = struct.unpack_from("<IQQ", data, 4)
+    if version not in (2, 3):
+        return {"error": f"不支持的 GGUF 版本: v{version}"}
+
+    off = 24
+    data_len = len(data)
+    scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    scalar_fmts = {
+        0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+        6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d",
+    }
+
+    def read_str() -> str:
+        nonlocal off
+        if off + 8 > data_len:
+            raise EOFError("truncated string length")
+        n = struct.unpack_from("<Q", data, off)[0]
+        off += 8
+        if n > 10_000_000 or off + n > data_len:
+            raise EOFError("truncated string payload")
+        s = data[off : off + n].decode("utf-8", errors="replace")
+        off += n
+        return s
+
+    def read_val(vtype: int) -> Any:
+        nonlocal off
+        if vtype == 8:
+            return read_str()
+        if vtype == 9:
+            if off + 12 > data_len:
+                raise EOFError("truncated array header")
+            atype, alen = struct.unpack_from("<IQ", data, off)
+            off += 12
+            if atype in scalar_sizes:
+                skip = scalar_sizes[atype] * alen
+                if off + skip > data_len:
+                    raise EOFError("truncated scalar array")
+                off += skip
+                return f"<array[{alen}]>"
+            if atype == 8:
+                for _ in range(alen):
+                    if off + 8 > data_len:
+                        raise EOFError("truncated string array")
+                    slen = struct.unpack_from("<Q", data, off)[0]
+                    off += 8 + slen
+                    if off > data_len:
+                        raise EOFError("truncated string array item")
+                return f"<str_array[{alen}]>"
+            raise ValueError(f"unsupported nested array type {atype}")
+        if vtype not in scalar_sizes:
+            raise ValueError(f"unknown gguf value type {vtype}")
+        size = scalar_sizes[vtype]
+        if off + size > data_len:
+            raise EOFError("truncated scalar")
+        val = struct.unpack_from(scalar_fmts[vtype], data, off)[0]
+        off += size
+        return val
+
+    meta: dict[str, Any] = {
+        "version": version,
+        "tensor_count": tensor_count,
+        "kv_count": kv_count,
+        "partial": False,
+    }
+    for _ in range(min(kv_count, 4096)):
+        try:
+            key = read_str()
+            if off + 4 > data_len:
+                meta["partial"] = True
+                break
+            vtype = struct.unpack_from("<I", data, off)[0]
+            off += 4
+            val = read_val(vtype)
+        except (EOFError, struct.error, ValueError):
+            meta["partial"] = True
+            break
+        if not key.startswith("tokenizer."):
+            meta[key] = val
+    return meta
+
+
+def validate_gguf_header(meta: dict[str, Any], *, filename: str = "") -> tuple[bool, str]:
+    """Validate parsed GGUF header metadata to reject non-standalone/draft/imatrix/patch/diffusion/split files."""
+    if meta.get("error"):
+        return False, str(meta["error"])
+    label = filename.rsplit("/", 1)[-1] if filename else "GGUF 文件"
+
+    gtype = str(meta.get("general.type") or "").strip().lower()
+    if gtype in {"imatrix", "adapter"}:
+        return False, f"{label} 的 GGUF 类型为 `{gtype}`（非独立可运行模型权重）"
+
+    split_count = meta.get("split.count")
+    if isinstance(split_count, int) and split_count > 1:
+        return False, f"{label} 是分片 GGUF（共 {split_count} 片），当前单文件镜像不支持单独加载该分片"
+
+    arch = str(meta.get("general.architecture") or "").strip().lower()
+    partial = bool(meta.get("partial"))
+    if not arch:
+        if not partial:
+            return False, f"{label} 缺少 `general.architecture` 元数据（通常是权重补丁 patch / 辅助查找表，不能独立推理）"
+    else:
+        if arch in _NON_LLM_GGUF_ARCHS or arch.startswith(_NON_LLM_GGUF_ARCH_PREFIXES):
+            if arch == "dflash":
+                return False, f"{label} 是投机解码草稿头（架构 `{arch}`），不是独立主模型"
+            if arch == "clip":
+                return False, f"{label} 是视觉投影器（架构 `clip`），不能作为主模型加载"
+            return False, f"{label} 是图像/视频扩散等非文本架构（`{arch}`），llama.cpp 无法运行"
+
+    tensor_count = meta.get("tensor_count")
+    if isinstance(tensor_count, int):
+        if tensor_count <= 4:
+            return False, f"{label} 仅包含 {tensor_count} 个张量（辅助表或损坏文件，非完整模型）"
+        if arch:
+            block_count = meta.get(f"{arch}.block_count")
+            if isinstance(block_count, int) and block_count >= 8 and tensor_count < block_count * 2:
+                return (
+                    False,
+                    f"{label} 声明 {block_count} 层但仅含 {tensor_count} 个张量（典型 MTP/Draft 投机草稿头或权重补丁 patch，直接加载会触发 signal 11 崩溃）",
+                )
+    return True, ""
 
 # Higher priority = shown closer to top of quantization table.
 _QUANT_PRIORITY: dict[str, int] = {
@@ -308,13 +500,22 @@ class HuggingFaceCatalog:
         category_hint: ModelCategory | None = None,
         include_gated: bool = True,
     ) -> list[CatalogModel]:
-        fetch_limit = max(1, min(limit + (0 if include_gated else 6), 30))
+        fetch_limit = max(1, min(limit + (8 if include_gated else 12), 40))
         params: dict[str, Any] = {
             "filter": "gguf",
             "sort": sort,
             "direction": "-1",
             "limit": fetch_limit,
-            "expand[]": ["gated", "downloads", "likes", "tags", "private", "disabled"],
+            "expand[]": [
+                "gated",
+                "downloads",
+                "likes",
+                "tags",
+                "private",
+                "disabled",
+                "pipeline_tag",
+                "library_name",
+            ],
         }
         if query.strip():
             params["search"] = query.strip()
@@ -333,6 +534,10 @@ class HuggingFaceCatalog:
                 continue
             if raw.get("private") or raw.get("disabled"):
                 continue
+            pipeline_tag = str(raw.get("pipeline_tag") or "").strip().lower()
+            library_name = str(raw.get("library_name") or "").strip().lower()
+            if pipeline_tag in _NON_LLM_PIPELINES or library_name == "diffusers":
+                continue
             is_gated = bool(raw.get("gated"))
             if is_gated and not include_gated:
                 continue
@@ -340,6 +545,9 @@ class HuggingFaceCatalog:
             if not repo_id or "/" not in repo_id:
                 continue
             tags = [str(t) for t in (raw.get("tags") or []) if isinstance(t, str)]
+            tag_set_low = {t.lower() for t in tags}
+            if tag_set_low & _NON_LLM_PIPELINES or "diffusers" in tag_set_low:
+                continue
             cat = category_hint if category_hint and category_hint != ModelCategory.TRENDING else infer_category(repo_id, tags)
             short_title = repo_id.split("/", 1)[1]
             dl = int(raw.get("downloads") or 0)
@@ -461,7 +669,7 @@ class HuggingFaceCatalog:
                 path = str(entry.get("path", ""))
                 if not path.lower().endswith(".gguf"):
                     continue
-                if is_auxiliary_gguf(path):
+                if is_auxiliary_gguf(path) or is_fork_only_gguf(path):
                     continue
                 lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
                 size_bytes = int(lfs.get("size") or entry.get("size") or 0)
@@ -501,3 +709,18 @@ class HuggingFaceCatalog:
         mmprojs.sort(key=lambda f: (0 if "bf16" in f.path.lower() else 1, -f.size_bytes))
         weights.sort(key=lambda f: (-_QUANT_PRIORITY.get(f.quant_label, 40), f.size_bytes))
         return weights, mmprojs
+
+    def inspect_gguf_header(self, repo_id: str, file_path: str, *, max_bytes: int = 131_072) -> dict[str, Any]:
+        """Fetch only the leading header bytes of a remote GGUF via HTTP Range and parse its metadata."""
+        owner, _, name = repo_id.partition("/")
+        if not owner or not name or not file_path:
+            return {"error": f"无效的仓库或文件路径: {repo_id}/{file_path}"}
+        url = f"https://huggingface.co/{owner}/{name}/resolve/main/{file_path}"
+        headers = {"Range": f"bytes=0-{max(4095, max_bytes - 1)}"}
+        with self._client() as client:
+            resp = client.get(url, headers=headers, follow_redirects=True)
+            if resp.status_code not in (200, 206):
+                return {"http_status": resp.status_code, "error": f"HTTP {resp.status_code}"}
+            meta = parse_gguf_header(resp.content)
+            meta["http_status"] = resp.status_code
+            return meta

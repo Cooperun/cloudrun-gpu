@@ -499,6 +499,44 @@ class Gcloud:
         result = self._call(["run", "services", "delete", name, "--region", region], project=project, missing_ok=True)
         return result is not None
 
+    def recent_service_logs(
+        self,
+        service_name: str,
+        *,
+        region: str,
+        project: str,
+        limit: int = 25,
+    ) -> list[str]:
+        """Fetch recent Cloud Run revision container logs for post-failure diagnosis."""
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", service_name):
+            return []
+        filt = (
+            f'resource.type="cloud_run_revision" '
+            f'AND resource.labels.service_name="{service_name}" '
+            f'AND resource.labels.location="{region}"'
+        )
+        out = self._call(
+            [
+                "logging", "read", filt,
+                f"--limit={max(1, min(limit, 50))}",
+                "--order=desc",
+                "--freshness=15m",
+                "--format=value(severity,textPayload)",
+            ],
+            project=project,
+            timeout=20,
+        )
+        lines: list[str] = []
+        for raw in reversed((out or "").splitlines()):
+            if "\t" in raw:
+                sev, msg = raw.split("\t", 1)
+                sev, msg = sev.strip(), msg.strip()
+                if msg:
+                    lines.append(f"[{sev}] {msg}" if sev else msg)
+            elif raw.strip():
+                lines.append(raw.strip())
+        return lines
+
     def get_image_size_gb(self, image: str) -> float:
         if not image.split("/", 1)[0].endswith("-docker.pkg.dev"):
             return 0.0

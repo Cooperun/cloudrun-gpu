@@ -28,6 +28,7 @@ from .gcloud import (
     PROXY_KEY_ENV, Gcloud, build_image_uri, render_cloudbuild_yaml, render_cloudrun_service_yaml,
     resolve_image_uri, service_location, staging_objects,
 )
+from .hf_catalog import is_auxiliary_gguf, is_fork_only_gguf, parse_gguf_header, validate_gguf_header
 from .integrations import GATEWAY_TOKEN_REF, HookRunner, NewApiClient, ResmanClient, read_gateway_token
 from .models import LocalStore, safe_env_entry, service_to_dict, validate_service_name
 from .perf import PerformancePrediction, predict_performance as _predict_performance
@@ -689,17 +690,55 @@ class CrGpuEngine:
             }
         return {"state": "unknown", "status_code": code, "repo_url": repo_url, "message": f"HTTP {code}"}
 
+    def validate_hf_gguf_header(self, repo_id: str, file_path: str, *, max_bytes: int = 131_072) -> dict[str, Any]:
+        """Download only the leading GGUF header via HTTP Range (<=128KB) and validate runnability."""
+        repo = (repo_id or "").strip()
+        if not repo or repo.startswith(("gs://", "http://", "https://")) or "/" not in repo or not file_path:
+            return {"state": "ok", "reason": "", "meta": {}}
+        if not file_path.lower().endswith(".gguf"):
+            return {"state": "ok", "reason": "", "meta": {}}
+        url = f"https://huggingface.co/{repo}/resolve/main/{file_path}"
+        tok = self.get_hf_token()
+        headers = {"Range": f"bytes=0-{max(4095, max_bytes - 1)}"}
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        try:
+            with self._direct_client() as client:
+                resp = client.get(url, headers=headers, follow_redirects=True, timeout=15)
+        except (httpx.HTTPError, ValueError):
+            return {"state": "unknown", "reason": "GGUF 头预检超时，将跳过二进制头校验", "meta": {}}
+        if resp.status_code not in (200, 206):
+            return {"state": "unknown", "reason": f"Range 预检返回 HTTP {resp.status_code}", "meta": {}}
+        meta = parse_gguf_header(resp.content)
+        ok, reason = validate_gguf_header(meta, filename=file_path)
+        if not ok:
+            return {"state": "invalid", "reason": reason, "meta": meta}
+        return {"state": "ok", "reason": "", "meta": meta}
+
     def _preflight_hf_download(self, req: BuildRequest, on_progress: ProgressCallback | None) -> None:
-        """Fast HEAD check before Cloud Build so 401/403 GatedRepo/404 fails in <1s with exact URL."""
+        """Fast preflight before Cloud Build: reject auxiliary/fork-only files, 401/403/404, and invalid GGUF headers."""
+        if is_auxiliary_gguf(req.gguf_file):
+            raise CrGpuError(
+                f"已拦截非独立模型权重 `{req.gguf_file}`（imatrix / draft / mtp / dspark / patch / adapter / engram "
+                "不能作为主模型加载，强行部署会直接崩溃）。请改选标准单文件量化权重。"
+            )
+        fork_reason = is_fork_only_gguf(req.gguf_file)
+        if fork_reason:
+            raise CrGpuError(f"已拦截不兼容量化 `{req.gguf_file}`：{fork_reason}")
+
         repo = (req.hf_repo or "").strip()
         if not repo or repo.startswith(("gs://", "http://", "https://")) or "/" not in repo:
             return
-        _progress(on_progress, f"正在预检 HuggingFace 文件下载权限 ({repo})...")
+        _progress(on_progress, f"正在预检 HuggingFace 下载权限与 GGUF 文件头 ({repo})...")
         check = self.check_hf_file_access(repo, req.gguf_file)
         if check["state"] in ("need_login", "need_agree"):
             raise AuthError(check["message"])
         if check["state"] == "not_found":
             raise CrGpuError(check["message"])
+        if check["state"] == "ok":
+            hdr = self.validate_hf_gguf_header(repo, req.gguf_file)
+            if hdr["state"] == "invalid":
+                raise CrGpuError(f"GGUF 文件头校验未通过（已拦截构建）：{hdr['reason']}")
 
     def build_image(self, req: BuildRequest, *, on_progress: ProgressCallback | None = None) -> BuildResult:
         manifest = render_cloudbuild_yaml(req, self.config)
@@ -755,6 +794,52 @@ class CrGpuEngine:
         except GcloudError:
             warnings.append("Unable to read image size from Artifact Registry. The storage estimate may be incomplete.")
 
+    def _diagnose_deploy_failure(
+        self,
+        record: ServiceRecord,
+        err: GcloudError,
+        *,
+        secret: str | None = None,
+    ) -> GcloudError:
+        """Enrich Cloud Run container startup errors with tail container logs and actionable diagnosis."""
+        combined = f"{err} {err.stderr or ''}".lower()
+        if not any(tok in combined for tok in ("startup probe", "failed to start", "healthcheckcontainererror", "terminated", "container")):
+            return err
+        fetch_logs = getattr(self._gcloud, "recent_service_logs", None)
+        if not callable(fetch_logs):
+            return err
+        try:
+            raw_lines = fetch_logs(record.name, region=record.region, project=record.project_id, limit=25)
+        except Exception:
+            return err
+        if not raw_lines:
+            return err
+
+        cleaned: list[str] = []
+        for line in raw_lines:
+            text = redact_secret(str(line).strip(), secret or "")
+            if not text or "Starting new instance. Reason:" in text:
+                continue
+            cleaned.append(text)
+        tail = cleaned[-8:]
+        if not tail:
+            return err
+
+        joined = "\n".join(tail).lower()
+        hint = ""
+        if any(tok in joined for tok in ("signal 11", "sigsegv", "segmentation fault")):
+            hint = "诊断提示：容器收到 signal 11 (SIGSEGV) 崩溃，常见原因为 GGUF 权重残缺/投机草稿头(draft/mtp)/格式不兼容或 llama.cpp 暂不支持该架构。"
+        elif any(tok in joined for tok in ("signal 9", "sigkill", "out of memory", "cuda error: out of memory", "oom")):
+            hint = "诊断提示：容器触发 OOM (signal 9 / 显存或内存不足)，请降低量化档位、缩小上下文长度或升级更大显存 GPU。"
+        elif any(tok in joined for tok in ("unknown model architecture", "unknown tensor type", "failed to load model", "invalid gguf")):
+            hint = "诊断提示：官方 llama.cpp 镜像不支持该模型架构或定制量化格式（如 NariQ / PTQ1_0 需对应 fork）。"
+
+        log_block = "\n  ".join(tail)
+        extra = f"\n\n最近容器日志 ({record.name}):\n  {log_block}"
+        if hint:
+            extra += f"\n{hint}"
+        return GcloudError(f"{err}{extra}", returncode=err.returncode, stderr=err.stderr)
+
     def deploy(self, req: DeployRequest, *, on_progress: ProgressCallback | None = None) -> DeployResult:
         validate_service_name(req.name)
         runner, auth_mode = RunnerType(req.runner), AuthMode(req.auth_mode)
@@ -807,7 +892,11 @@ class CrGpuEngine:
                 if existing_key is None:
                     self._keychain.set(record.secret_ref, key)
             _progress(on_progress, f"Deploying {record.name} to Cloud Run.")
-            self._update_location(record, self._gcloud.replace_service(record, self._render(record, key)))
+            try:
+                replaced = self._gcloud.replace_service(record, self._render(record, key))
+            except GcloudError as exc:
+                raise self._diagnose_deploy_failure(record, exc, secret=key) from None
+            self._update_location(record, replaced)
             record.updated_at = self._timestamp()
             self._store.upsert(record, secret=key)
             self._update_storage(record, warnings)
@@ -900,7 +989,10 @@ class CrGpuEngine:
                 _progress(on_progress, f"Recreating {name} from its retained image.")
                 key = self._key(record)
                 session_started = self._timestamp()
-                remote = self._gcloud.replace_service(record, self._render(record, key))
+                try:
+                    remote = self._gcloud.replace_service(record, self._render(record, key))
+                except GcloudError as exc:
+                    raise self._diagnose_deploy_failure(record, exc, secret=key) from None
                 record.last_woken_at = session_started
                 record.last_revision = ""
             self._update_location(record, remote)
