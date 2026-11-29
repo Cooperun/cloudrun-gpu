@@ -526,11 +526,43 @@ class CrGpuEngine:
             zonal_redundancy=not record.budget.disable_zonal_redundancy,
         )
 
+    def _preflight_hf_download(self, req: BuildRequest, on_progress: ProgressCallback | None) -> None:
+        """Fast HEAD check before Cloud Build so 401/403 GatedRepo/404 fails in <1s with exact URL."""
+        repo = (req.hf_repo or "").strip()
+        if not repo or repo.startswith(("gs://", "http://", "https://")) or "/" not in repo:
+            return
+        url = f"https://huggingface.co/{repo}/resolve/main/{req.gguf_file}"
+        tok = self.get_hf_token()
+        headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+        _progress(on_progress, f"正在预检 HuggingFace 文件下载权限 ({repo})...")
+        try:
+            with self._direct_client() as client:
+                resp = client.head(url, headers=headers, timeout=15)
+        except (httpx.HTTPError, ValueError):
+            # Local network hiccup shouldn't block GCP Cloud Build from pulling directly.
+            return
+        if resp.status_code == 401:
+            raise AuthError(
+                f"模型仓库 {repo} 需要 HuggingFace 登录权限（HTTP 401）。"
+                "请先在 TUI 按 h 或运行 `crgpu hf-login` 配置 Read Token。"
+            )
+        if resp.status_code == 403:
+            who = self.config.hf_username or "当前 HF 账号"
+            err_code = resp.headers.get("x-error-code") or "Forbidden"
+            raise AuthError(
+                f"账号 {who} 尚无权限下载 {repo}（HTTP 403 {err_code}）：\n"
+                f"1. 请先在浏览器打开 https://huggingface.co/{repo} 点击 Agree / Submit 同意模型许可协议；\n"
+                "2. 若使用的是 Fine-grained Token，请确认勾选了「Read access to contents of all public gated repos you can access」（或改用 Classic Read Token）。"
+            )
+        if resp.status_code == 404:
+            raise CrGpuError(f"未在 HuggingFace 找到文件 {repo}/{req.gguf_file}（HTTP 404），请检查量化文件名。")
+
     def build_image(self, req: BuildRequest, *, on_progress: ProgressCallback | None = None) -> BuildResult:
         manifest = render_cloudbuild_yaml(req, self.config)
         image = build_image_uri(req, self.config)
         if req.dry_run:
             return BuildResult("", image, "DRY_RUN", 0, 0, False, dry_run_yaml=manifest)
+        self._preflight_hf_download(req, on_progress)
         _progress(on_progress, "Submitting Zstd OCI image build to Cloud Build.")
         started = self._monotonic()
         build = self._gcloud.submit_build(manifest)

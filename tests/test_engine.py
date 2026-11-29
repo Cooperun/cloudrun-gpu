@@ -517,3 +517,16 @@ def test_crgpu_setup_command_and_local_hf_token_detection(setup, monkeypatch):
         assert "hf_LocalCachedToken123456" not in res.stdout
     finally:
         set_engine_factory(None)
+
+
+def test_build_preflight_catches_hf_403_gated_repo_before_cloud_build(setup):
+    engine, gcloud, keychain, _, _, _, http, _ = setup
+    engine.save_config(replace(engine.config, hf_username="alice", hf_token_secret_name="crgpu-hf-token"))
+    keychain.get.return_value = "hf_TestValidToken123456"
+    http.side_effect = [httpx.Response(403, headers={"x-error-code": "GatedRepo"})]
+    req = BuildRequest(name="gated-demo", hf_repo="org/Gated-Demo-GGUF", gguf_file="demo.gguf")
+    with pytest.raises(AuthError) as err:
+        engine.build_image(req)
+    assert "https://huggingface.co/org/Gated-Demo-GGUF" in str(err.value)
+    assert "403" in str(err.value)
+    gcloud.submit_build.assert_not_called()
