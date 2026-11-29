@@ -414,6 +414,8 @@ class CrGpuApp(App[None]):
         self._deploy_blocked_reason: str = ""
         self._deploy_in_progress: bool = False
         self._repo_access: dict[str, str] = {}  # repo_id -> "ok" | "need_login" | "need_agree" | "checking" | "unknown"
+        self._gpu_quotas: dict[str, dict[str, int]] | None = None
+        self._quants_loaded: bool = False
 
     def compose(self) -> ComposeResult:
         cfg = self.engine.load_config()
@@ -542,8 +544,22 @@ class CrGpuApp(App[None]):
         self._reload_services_table(refresh_live=False)
         self._refresh_matrix()
         self._load_category("trending", live=False)  # Instant curated render; user clicks or searches for live HF
+        self._bg_fetch_gpu_quotas()
         self._focus_tab_primary_widget(self._initial_tab)
         self._log("已进入 crgpu 全屏控制台。按 [bold cyan]1/2/3[/bold cyan] 切标签，按 [bold cyan]/[/bold cyan] 搜模型，[bold cyan]Space[/bold cyan] 勾选。")
+
+    @work(thread=True)
+    def _bg_fetch_gpu_quotas(self) -> None:
+        fn = getattr(self.engine, "fetch_gpu_quotas", None)
+        if not callable(fn):
+            return
+        try:
+            q = fn()
+        except Exception:
+            q = None
+        if q:
+            self._gpu_quotas = q
+            self.call_from_thread(self._refresh_deploy_telemetry)
 
     def _focus_tab_primary_widget(self, tab_id: str) -> None:
         target_map = {
@@ -1095,10 +1111,12 @@ class CrGpuApp(App[None]):
         self._quants = []
         self._mmprojs = []
         self._selected_quant = None
+        self._quants_loaded = False
         qtbl = self.query_one("#quants-table", DataTable)
         qtbl.clear()
 
         if item["kind"] == "image":
+            self._quants_loaded = True
             name_seed = str(item.get("service_name") or str(item.get("short_name", "")).split(":")[0])
             self.query_one("#name-input", Input).value = _sanitize_name(name_seed)
             self.query_one("#quants-box", Vertical).border_title = "② 已有 Zstd 镜像（无需重新构建）"
@@ -1147,10 +1165,14 @@ class CrGpuApp(App[None]):
             return
         if access_state:
             self._repo_access[repo_id] = access_state
+        self._quants_loaded = True
         self._quants = weights
         self._mmprojs = mmprojs
         mm_note = f" · 检测到 {mmprojs[0].path}" if mmprojs else ""
-        self.query_one("#quants-box", Vertical).border_title = f"② 量化档位 ({len(weights)} 个{mm_note})"
+        if not weights:
+            self.query_one("#quants-box", Vertical).border_title = "② 无单文件 GGUF（仅含分片目录或 imatrix 校准文件）"
+        else:
+            self.query_one("#quants-box", Vertical).border_title = f"② 量化档位 ({len(weights)} 个{mm_note})"
         self.query_one("#chk-mmproj", Checkbox).value = bool(mmprojs)
 
         qtbl = self.query_one("#quants-table", DataTable)
@@ -1256,12 +1278,27 @@ class CrGpuApp(App[None]):
         gated_unauth = bool(selected_model and selected_model.is_gated and not cfg.hf_token_secret_name)
         repo_access = self._repo_access.get(selected_model.repo_id, "") if selected_model else ""
         gated_need_agree = bool(selected_model and selected_model.is_gated and cfg.hf_token_secret_name and repo_access == "need_agree")
+        no_single_gguf = bool(selected_model and self._quants_loaded and not self._quants)
+
+        gpu_quota_err = ""
+        if self._gpu_quotas and hasattr(self.engine, "check_gpu_quota_for_preset"):
+            q_ok, q_reason = self.engine.check_gpu_quota_for_preset(
+                self._selected_gpu,
+                zonal_redundancy=zonal,
+                quotas=self._gpu_quotas,
+            )
+            if not q_ok:
+                gpu_quota_err = q_reason
 
         blocked = ""
         if over_budget:
             blocked = f"超出小时上限 (${est.max_total_usd_per_hour:.2f}/h > ${cap:.2f}/h)"
         elif over_quota:
             blocked = f"超出区域内存配额 ({mem_needed:.1f} GiB > {cfg.regional_memory_quota_gi} GiB)"
+        elif gpu_quota_err:
+            blocked = gpu_quota_err
+        elif no_single_gguf:
+            blocked = "该仓库无单文件 GGUF（仅含多分片目录或 imatrix 文件，请换单文件 GGUF 仓库）"
         self._deploy_blocked_reason = blocked
 
         card = self.query_one("#telemetry-card", Static)
@@ -1476,6 +1513,14 @@ class CrGpuApp(App[None]):
 
         self.call_from_thread(self._log, f"[cyan]🚀 [{tag}] 开始处理 {escape_markup(deploy_req.name)} ({deploy_req.preset_id})...[/cyan]")
         try:
+            if not deploy_req.dry_run and hasattr(self.engine, "check_gpu_quota_for_preset"):
+                q_ok, q_reason = self.engine.check_gpu_quota_for_preset(
+                    deploy_req.preset_id,
+                    zonal_redundancy=not deploy_req.budget.disable_zonal_redundancy,
+                    quotas=self._gpu_quotas,
+                )
+                if not q_ok:
+                    raise CrGpuError(q_reason)
             if build_req is not None:
                 stage[0] = "Cloud Build Zstd 构建（首次通常 3-12 分钟）"
                 b_res = self.engine.build_image(

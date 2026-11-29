@@ -617,6 +617,13 @@ class Gcloud:
             raise AuthError("gcloud did not return an identity token for Cloud Run IAM.")
         return token
 
+    def access_token(self) -> str:
+        """Return short-lived Google Cloud OAuth access token (never logged or persisted)."""
+        token = self._call(["auth", "print-access-token"], include_project=False, sensitive=True, timeout=20).strip()
+        if not token:
+            raise AuthError("gcloud did not return an OAuth access token.")
+        return token
+
     def sync_secret_manager(self, secret_name: str, secret_value: str) -> str:
         """Create/update a GCP Secret Manager secret via stdin and grant Cloud Build read access."""
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", secret_name):

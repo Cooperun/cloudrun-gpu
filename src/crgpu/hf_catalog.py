@@ -177,6 +177,16 @@ _QUANT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SPLIT_PATTERN = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
+_AUX_GGUF_RE = re.compile(
+    r"(?:^imatrix|(?:^|[_.-])(?:vocab|tokenizer|adapter|lora)(?:[_.-]|\.gguf$))",
+    re.IGNORECASE,
+)
+
+
+def is_auxiliary_gguf(path: str) -> bool:
+    """Return True for non-runnable calibration/vocab/adapter GGUF files like `imatrix.gguf`."""
+    base = path.rsplit("/", 1)[-1]
+    return bool(_AUX_GGUF_RE.search(base))
 
 # Higher priority = shown closer to top of quantization table.
 _QUANT_PRIORITY: dict[str, int] = {
@@ -442,39 +452,50 @@ class HuggingFaceCatalog:
                 payload = resp.json()
             return payload if isinstance(payload, list) else []
 
-        entries = _fetch(recursive=False)
-        gguf_entries = [e for e in entries if isinstance(e, dict) and str(e.get("path", "")).lower().endswith(".gguf")]
-        if not gguf_entries:
-            entries = _fetch(recursive=True)
-            gguf_entries = [e for e in entries if isinstance(e, dict) and str(e.get("path", "")).lower().endswith(".gguf")]
+        def _parse(entries: list[dict[str, Any]]) -> tuple[list[GgufFileInfo], list[GgufFileInfo]]:
+            weights_out: list[GgufFileInfo] = []
+            mmprojs_out: list[GgufFileInfo] = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                path = str(entry.get("path", ""))
+                if not path.lower().endswith(".gguf"):
+                    continue
+                if is_auxiliary_gguf(path):
+                    continue
+                lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
+                size_bytes = int(lfs.get("size") or entry.get("size") or 0)
+                size_gb = size_bytes / 1_000_000_000 if size_bytes > 0 else 0.0
+                is_mmproj = "mmproj" in path.lower()
+                is_split = bool(_SPLIT_PATTERN.search(path))
+                quant = extract_quant_label(path)
+                est_vram, rec_gpu = estimate_vram_and_gpu(size_gb)
+                storage_usd = max(0.0, size_gb - 0.5) * 0.10 if size_gb > 0 else 0.0
+                info = GgufFileInfo(
+                    path=path,
+                    size_bytes=size_bytes,
+                    size_gb=size_gb,
+                    quant_label=quant,
+                    is_mmproj=is_mmproj,
+                    is_split=is_split,
+                    estimated_vram_gb=est_vram,
+                    recommended_gpu=rec_gpu,
+                    storage_usd_per_month=storage_usd,
+                )
+                if is_mmproj:
+                    mmprojs_out.append(info)
+                elif not is_split:
+                    weights_out.append(info)
+            return weights_out, mmprojs_out
 
-        weights: list[GgufFileInfo] = []
-        mmprojs: list[GgufFileInfo] = []
-        for entry in gguf_entries:
-            path = str(entry.get("path", ""))
-            lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
-            size_bytes = int(lfs.get("size") or entry.get("size") or 0)
-            size_gb = size_bytes / 1_000_000_000 if size_bytes > 0 else 0.0
-            is_mmproj = "mmproj" in path.lower()
-            is_split = bool(_SPLIT_PATTERN.search(path))
-            quant = extract_quant_label(path)
-            est_vram, rec_gpu = estimate_vram_and_gpu(size_gb)
-            storage_usd = max(0.0, size_gb - 0.5) * 0.10 if size_gb > 0 else 0.0
-            info = GgufFileInfo(
-                path=path,
-                size_bytes=size_bytes,
-                size_gb=size_gb,
-                quant_label=quant,
-                is_mmproj=is_mmproj,
-                is_split=is_split,
-                estimated_vram_gb=est_vram,
-                recommended_gpu=rec_gpu,
-                storage_usd_per_month=storage_usd,
-            )
-            if is_mmproj:
-                mmprojs.append(info)
-            elif not is_split:
-                weights.append(info)
+        root_entries = _fetch(recursive=False)
+        weights, mmprojs = _parse(root_entries)
+        has_subdirs = any(isinstance(e, dict) and e.get("type") == "directory" for e in root_entries)
+        if not weights and has_subdirs:
+            rec_weights, rec_mmprojs = _parse(_fetch(recursive=True))
+            weights = rec_weights
+            if not mmprojs:
+                mmprojs = rec_mmprojs
 
         # Sort mmprojs (prefer bf16/f16) and weights (prefer curated popular quantizations first)
         mmprojs.sort(key=lambda f: (0 if "bf16" in f.path.lower() else 1, -f.size_bytes))

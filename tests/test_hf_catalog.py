@@ -130,3 +130,34 @@ def test_search_models_marks_gated_and_skips_private_repos():
     # Opt-out filter still available when include_gated=False
     open_only = cat.search_models("model", limit=5, include_gated=False)
     assert [m.repo_id for m in open_only] == ["org/Open-Model-GGUF"]
+
+
+def test_inspect_repo_ggufs_excludes_imatrix_and_vocab_while_keeping_imatrix_quantized_models():
+    tree_root = [
+        {"type": "file", "path": "imatrix.gguf", "size": 1_578_000_000},
+        {"type": "file", "path": "ggml-vocab-demo.gguf", "size": 5_000_000},
+        {"type": "file", "path": "mmproj-BF16.gguf", "size": 972_000_000},
+        {"type": "directory", "path": "Mix-128G"},
+    ]
+    tree_rec = [
+        *tree_root,
+        {"type": "file", "path": "Mix-128G/model-00001-of-00003.gguf", "size": 45_000_000_000},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("recursive") == "true":
+            return httpx.Response(200, json=tree_rec)
+        return httpx.Response(200, json=tree_root)
+
+    cat = HuggingFaceCatalog(client_factory=_mock_client_factory(handler))
+    weights, mmprojs = cat.inspect_repo_ggufs("org/Split-Only-GGUF")
+    assert weights == []
+    assert [m.path for m in mmprojs] == ["mmproj-BF16.gguf"]
+
+    # Meanwhile, a real model quantized WITH imatrix (e.g. Qwen3-Q4_K_M-imatrix.gguf) MUST be kept!
+    def handler2(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"type": "file", "path": "Qwen3-14B-Q4_K_M-imatrix.gguf", "size": 9_000_000_000}])
+
+    cat2 = HuggingFaceCatalog(client_factory=_mock_client_factory(handler2))
+    w2, _ = cat2.inspect_repo_ggufs("org/Imatrix-Quant-GGUF")
+    assert [w.path for w in w2] == ["Qwen3-14B-Q4_K_M-imatrix.gguf"]

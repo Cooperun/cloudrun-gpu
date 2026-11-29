@@ -186,6 +186,90 @@ class CrGpuEngine:
         """List accessible GCP projects for the currently logged-in Google account."""
         return self._gcloud.list_projects(limit=limit)
 
+    def fetch_gpu_quotas(self) -> dict[str, dict[str, int]] | None:
+        """Query live Cloud Run GPU quotas for the configured project/region via Service Usage API.
+
+        Returns e.g. `{"nvidia-l4": {"non_zonal": 0, "zonal": 0}, "nvidia-rtx-pro-6000": {"non_zonal": 3000, "zonal": 0}}`,
+        or None if unavailable/offline.
+        """
+        cfg = self.load_config()
+        if not cfg.project_id or cfg.project_id == "my-gcp-project":
+            return None
+        try:
+            token = self._gcloud.access_token()
+            url = f"https://serviceusage.googleapis.com/v1beta1/projects/{cfg.project_id}/services/run.googleapis.com/consumerQuotaMetrics"
+            with self._direct_client() as client:
+                resp = client.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=12)
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+        except Exception:
+            return None
+
+        metric_map = {
+            "run.googleapis.com/nvidia_l4_gpu_allocation": ("nvidia-l4", "zonal"),
+            "run.googleapis.com/nvidia_l4_gpu_allocation_no_zonal_redundancy": ("nvidia-l4", "non_zonal"),
+            "run.googleapis.com/nvidia_rtx_pro_6000_gpu_allocation": ("nvidia-rtx-pro-6000", "zonal"),
+            "run.googleapis.com/nvidia_rtx_pro_6000_gpu_allocation_no_zonal_redundancy": ("nvidia-rtx-pro-6000", "non_zonal"),
+        }
+        quotas: dict[str, dict[str, int]] = {
+            "nvidia-l4": {"non_zonal": 0, "zonal": 0},
+            "nvidia-rtx-pro-6000": {"non_zonal": 0, "zonal": 0},
+        }
+        found_any = False
+        for metric in payload.get("metrics", []):
+            key = metric_map.get(str(metric.get("metric") or ""))
+            if not key:
+                continue
+            found_any = True
+            accel, mode = key
+            best = 0
+            for lim in metric.get("consumerQuotaLimits", []):
+                for bucket in lim.get("quotaBuckets", []):
+                    dims = bucket.get("dimensions") or {}
+                    if dims and dims.get("region") != cfg.region:
+                        continue
+                    raw = bucket.get("effectiveLimit")
+                    if raw is None:
+                        raw = bucket.get("defaultLimit")
+                    try:
+                        val = int(raw) if raw is not None else 0
+                    except (TypeError, ValueError):
+                        val = 0
+                    if dims.get("region") == cfg.region:
+                        best = max(best, val)
+                    elif best == 0:
+                        best = max(best, val)
+            quotas[accel][mode] = best
+        return quotas if found_any else None
+
+    def check_gpu_quota_for_preset(
+        self,
+        preset_id: str,
+        *,
+        zonal_redundancy: bool = False,
+        quotas: dict[str, dict[str, int]] | None = None,
+    ) -> tuple[bool, str]:
+        """Return `(ok, reason)` checking live Cloud Run GPU quota for the chosen preset."""
+        q = quotas if quotas is not None else self.fetch_gpu_quotas()
+        if not q:
+            return True, ""
+        preset = self.get_preset(preset_id)
+        mode = "zonal" if zonal_redundancy else "non_zonal"
+        mode_zh = "区域冗余" if zonal_redundancy else "非冗余"
+        limit = q.get(preset.accelerator, {}).get(mode, 0)
+        if limit > 0:
+            return True, ""
+
+        available_opts: list[str] = []
+        for p in self.list_presets():
+            if q.get(p.accelerator, {}).get("non_zonal", 0) > 0:
+                available_opts.append(f"{p.id} (非冗余)")
+            if q.get(p.accelerator, {}).get("zonal", 0) > 0:
+                available_opts.append(f"{p.id} (冗余)")
+        avail_str = f"当前可用: {', '.join(available_opts)}" if available_opts else "当前区域暂无可用 GPU 配额，请前往 g.co/cloudrun/gpu-quota 申请"
+        return False, f"GCP 项目在 {self.config.region} 无 {preset.id} ({preset.accelerator}) {mode_zh}配额（{avail_str}）"
+
     def gcp_doctor(self) -> GcpDoctorReport:
         """Run a read-only readiness & authentication audit for GCP + optional HuggingFace."""
         cfg = self.load_config()
@@ -348,7 +432,36 @@ class CrGpuEngine:
             except GcloudError:
                 checks.append(GcpDoctorCheck("ar_repos", "AR 镜像与代理仓库", "warn", "无法检查 AR 仓库列表", "运行 crgpu gcp-login --bootstrap 初始化"))
 
-        # 7. Optional HuggingFace auth
+        # 7. Real-time Cloud Run GPU quota discovery (read-only)
+        if project_ok:
+            gpu_quotas = self.fetch_gpu_quotas()
+            if gpu_quotas:
+                parts: list[str] = []
+                any_avail = False
+                for accel, label in (("nvidia-rtx-pro-6000", "RTX Pro 6000"), ("nvidia-l4", "L4")):
+                    nz = gpu_quotas.get(accel, {}).get("non_zonal", 0)
+                    zn = gpu_quotas.get(accel, {}).get("zonal", 0)
+                    if nz > 0 or zn > 0:
+                        any_avail = True
+                        tags = []
+                        if nz > 0:
+                            tags.append(f"非冗余 ✅ ({nz})")
+                        if zn > 0:
+                            tags.append(f"冗余 ✅ ({zn})")
+                        parts.append(f"{label}: {' / '.join(tags)}")
+                    else:
+                        parts.append(f"{label}: 无配额")
+                checks.append(
+                    GcpDoctorCheck(
+                        "gpu_quota",
+                        f"GPU 实时配额 ({cfg.region})",
+                        "ok" if any_avail else "fail",
+                        " · ".join(parts),
+                        "" if any_avail else "前往 g.co/cloudrun/gpu-quota 申请 Cloud Run GPU 配额",
+                    )
+                )
+
+        # 8. Optional HuggingFace auth
         if cfg.hf_token_secret_name:
             who = f"@{cfg.hf_username} · " if cfg.hf_username else ""
             checks.append(GcpDoctorCheck("hf_auth", "HuggingFace 授权 (可选)", "ok", f"{who}Secret Manager ({cfg.hf_token_secret_name})"))

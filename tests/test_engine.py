@@ -530,3 +530,39 @@ def test_build_preflight_catches_hf_403_gated_repo_before_cloud_build(setup):
     assert "https://huggingface.co/org/Gated-Demo-GGUF" in str(err.value)
     assert "403" in str(err.value)
     gcloud.submit_build.assert_not_called()
+
+
+def test_fetch_gpu_quotas_and_block_zero_quota_preset(setup):
+    engine, gcloud, _, _, _, _, http, _ = setup
+    engine.save_config(replace(engine.config, project_id="real-proj", region="us-central1"))
+    gcloud.access_token.return_value = "fake-gcp-token"
+    http.side_effect = [
+        httpx.Response(
+            200,
+            json={
+                "metrics": [
+                    {
+                        "metric": "run.googleapis.com/nvidia_l4_gpu_allocation_no_zonal_redundancy",
+                        "consumerQuotaLimits": [{"quotaBuckets": [{"dimensions": {}, "effectiveLimit": None}]}],
+                    },
+                    {
+                        "metric": "run.googleapis.com/nvidia_rtx_pro_6000_gpu_allocation_no_zonal_redundancy",
+                        "consumerQuotaLimits": [
+                            {"quotaBuckets": [{"dimensions": {"region": "us-central1"}, "effectiveLimit": "3000"}]}
+                        ],
+                    },
+                ]
+            },
+        )
+    ]
+    quotas = engine.fetch_gpu_quotas()
+    assert quotas == {
+        "nvidia-l4": {"non_zonal": 0, "zonal": 0},
+        "nvidia-rtx-pro-6000": {"non_zonal": 3000, "zonal": 0},
+    }
+    ok_l4, msg_l4 = engine.check_gpu_quota_for_preset("l4-24g", zonal_redundancy=False, quotas=quotas)
+    assert not ok_l4 and "rtx6000-48g (非冗余)" in msg_l4
+    ok_48, _ = engine.check_gpu_quota_for_preset("rtx6000-48g", zonal_redundancy=False, quotas=quotas)
+    assert ok_48 is True
+    ok_48_zonal, _ = engine.check_gpu_quota_for_preset("rtx6000-48g", zonal_redundancy=True, quotas=quotas)
+    assert ok_48_zonal is False
