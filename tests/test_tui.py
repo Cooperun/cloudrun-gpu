@@ -57,6 +57,18 @@ class FakeCatalog:
                 likes=640,
                 is_live=live,
             ),
+            CatalogModel(
+                repo_id="org/Gated-Mini-GGUF",
+                title="Gated Mini",
+                category=category,
+                description="需 HF 授权",
+                recommended_gpu="rtx6000-48g",
+                default_gguf="gated-mini-Q6_K.gguf",
+                downloads=22000,
+                likes=120,
+                is_live=live,
+                is_gated=True,
+            ),
         ]
         return models[:limit], live
 
@@ -135,6 +147,16 @@ class FakeTuiEngine:
         self.sleep_calls: list[str] = []
         self.build_calls: list[BuildRequest] = []
         self.deploy_calls: list[DeployRequest] = []
+        self.hf_tokens: list[str] = []
+
+    def get_hf_token(self):
+        return self.hf_tokens[-1] if self.hf_tokens else None
+
+    def configure_hf_auth(self, token: str, *, secret_name: str = "crgpu-hf-token", sync_gcp: bool = True, on_progress=None):
+        self.hf_tokens.append(token)
+        self.config.hf_token_secret_name = secret_name
+        self.config.hf_username = "demo-user"
+        return {"ok": True, "username": "demo-user", "keychain_ref": "keychain://crgpu/api/hf-token", "secret_name": secret_name, "gcp_synced": sync_gcp}
 
     def list_presets(self):
         return pricing.list_presets()
@@ -271,11 +293,29 @@ def test_tui_services_multiselect_sleep_and_deploy_studio_telemetry():
             await pilot.pause(0.2)
             assert app.query_one("#main-tabs", TabbedContent).active == "tab-deploy"
 
-            # Models & quants loaded asynchronously
+            # Models & quants loaded asynchronously (including 3rd 🔒 gated model!)
             mtbl = app.query_one("#models-table", DataTable)
             qtbl = app.query_one("#quants-table", DataTable)
-            assert mtbl.row_count == 2
+            assert mtbl.row_count == 3
             assert qtbl.row_count >= 1
+
+            # Highlighting 🔒 gated model before HF login prompts login on deploy button & opens HfLoginScreen
+            mtbl.move_cursor(row=2)
+            await pilot.pause(0.2)
+            assert "HF" in str(app.query_one("#btn-deploy", Button).label)
+            await pilot.click("#btn-deploy")
+            await pilot.pause(0.15)
+            # Save HF token inside modal -> unlocks gated model!
+            app.screen.query_one("#hf-token-input", Input).value = "hf_TestToken1234567890"
+            await pilot.click("#btn-hf-save")
+            await pilot.pause(0.2)
+            assert engine.hf_tokens == ["hf_TestToken1234567890"]
+            assert engine.config.hf_token_secret_name == "crgpu-hf-token"
+            assert "构建并部署" in str(app.query_one("#btn-deploy", Button).label)
+
+            # Move back to row 0 for budget & search assertions
+            mtbl.move_cursor(row=0)
+            await pilot.pause(0.2)
 
             # Telemetry card shows real-time performance prediction & allows deploy within budget
             telemetry = str(app.query_one("#telemetry-card", Static).render())

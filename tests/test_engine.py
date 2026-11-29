@@ -428,3 +428,30 @@ def test_iam_uses_identity_token_and_skips_unauthenticated_probe(setup):
     result = engine.test_service("demo")
     assert result.chat_ok and result.health_ok and result.models_ok and not result.unauth_rejected_401
     assert http.call_count == 3
+
+
+def test_configure_and_clear_hf_auth_stores_zero_plaintext_on_disk(setup, tmp_path):
+    engine, gcloud, keychain, _, _, _, http, _ = setup
+    fake_hf_tok = "hf_FakeTestToken1234567890"
+    gcloud.sync_secret_manager.return_value = "crgpu-hf-token"
+
+    def handle(req):
+        assert req.url.path == "/api/whoami-v2"
+        assert req.headers["Authorization"] == f"Bearer {fake_hf_tok}"
+        return httpx.Response(200, json={"name": "alice-hf"})
+
+    http.side_effect = handle
+    res = engine.configure_hf_auth(fake_hf_tok)
+    assert res["username"] == "alice-hf"
+    assert res["secret_name"] == "crgpu-hf-token"
+    assert res["gcp_synced"] is True
+    keychain.set.assert_called_once_with("keychain://crgpu/api/hf-token", fake_hf_tok)
+    gcloud.sync_secret_manager.assert_called_once_with("crgpu-hf-token", fake_hf_tok)
+    cfg_text = (tmp_path / "config.toml").read_text()
+    assert fake_hf_tok not in cfg_text
+    assert 'hf_token_secret_name = "crgpu-hf-token"' in cfg_text
+    assert 'hf_username = "alice-hf"' in cfg_text
+
+    engine.clear_hf_auth()
+    keychain.delete.assert_called_once_with("keychain://crgpu/api/hf-token")
+    assert engine.load_config().hf_token_secret_name == ""

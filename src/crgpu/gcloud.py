@@ -108,12 +108,21 @@ def render_cloudbuild_yaml(req: BuildRequest, config: GlobalConfig) -> str:
     sources = _build_sources(req)
     if not req.machine_type or type(req.disk_size_gb) is not int or req.disk_size_gb < 1:
         raise CrGpuError("Cloud Build requires a machine type and a positive disk size.")
+    hf_secret = (config.hf_token_secret_name or "").strip()
+    if hf_secret and not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", hf_secret):
+        raise CrGpuError("Invalid GCP Secret Manager secret name for HuggingFace token.")
+    use_hf_secret = bool(hf_secret) and any(not uri.startswith("gs://") for uri, _ in sources)
+
     dockerfile = [f"FROM {base}", "COPY model.gguf /models/model.gguf", "ENV LLAMA_ARG_MODEL=/models/model.gguf"]
     downloads = ["set -euo pipefail"]
+    if use_hf_secret:
+        downloads.append('CURL_AUTH=(); [ -n "${HF_TOKEN:-}" ] && CURL_AUTH=(-H "Authorization: Bearer ${HF_TOKEN}")')
     for uri, dest in sources:
         argument = shlex.quote(uri)
         if uri.startswith("gs://"):
             downloads.append(f"gcloud storage cp {argument} {dest}")
+        elif use_hf_secret:
+            downloads.append(f'curl --fail --location --retry 3 "${{CURL_AUTH[@]}}" --output {dest} {argument}')
         else:
             downloads.append(f"curl --fail --location --retry 3 --output {dest} {argument}")
         if dest == "mmproj.gguf":
@@ -148,14 +157,32 @@ def render_cloudbuild_yaml(req: BuildRequest, config: GlobalConfig) -> str:
         "fi\n"
         f"docker buildx build --platform linux/amd64 --provenance=false --output {output} .\n"
     ).replace("$", "$$")
-    return _dump({
+    prepare_step: dict[str, Any] = {
+        "id": "prepare-model",
+        "name": "gcr.io/google.com/cloudsdktool/cloud-sdk:slim",
+        "entrypoint": "bash",
+        "args": ["-c", _Literal(prepare)],
+    }
+    if use_hf_secret:
+        prepare_step["secretEnv"] = ["HF_TOKEN"]
+    manifest: dict[str, Any] = {
         "steps": [
-            {"id": "prepare-model", "name": "gcr.io/google.com/cloudsdktool/cloud-sdk:slim", "entrypoint": "bash", "args": ["-c", _Literal(prepare)]},
+            prepare_step,
             {"id": "push-zstd-oci", "name": "gcr.io/cloud-builders/docker", "entrypoint": "bash", "args": ["-c", _Literal(build)]},
         ],
         "options": {"machineType": req.machine_type, "diskSizeGb": req.disk_size_gb, "logging": "CLOUD_LOGGING_ONLY"},
         "timeout": "3600s",
-    })
+    }
+    if use_hf_secret:
+        manifest["availableSecrets"] = {
+            "secretManager": [
+                {
+                    "versionName": f"projects/{config.project_id}/secrets/{hf_secret}/versions/latest",
+                    "env": "HF_TOKEN",
+                }
+            ]
+        }
+    return _dump(manifest)
 
 
 # Cloud Run only exposes the ingress container. The proxy uses the shared loopback
@@ -562,6 +589,47 @@ class Gcloud:
         if not token:
             raise AuthError("gcloud did not return an identity token for Cloud Run IAM.")
         return token
+
+    def sync_secret_manager(self, secret_name: str, secret_value: str) -> str:
+        """Create/update a GCP Secret Manager secret via stdin and grant Cloud Build read access."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", secret_name):
+            raise CrGpuError("Invalid Secret Manager secret name.")
+        if not secret_value:
+            raise AuthError("Secret value must be nonempty.")
+        try:
+            existing = self._call(["secrets", "describe", secret_name, "--format=json"], missing_ok=True)
+        except GcloudError as exc:
+            # Auto-enable Secret Manager API on first use if disabled on the project.
+            if "secretmanager.googleapis.com" in (exc.stderr or "") or "not enabled" in (exc.stderr or "").lower():
+                self._call(["services", "enable", "secretmanager.googleapis.com"], timeout=180)
+                existing = self._call(["secrets", "describe", secret_name, "--format=json"], missing_ok=True)
+            else:
+                raise
+        if existing is None:
+            self._call(["secrets", "create", secret_name, "--replication-policy=automatic"])
+        # Pipe secret via stdin (`--data-file=-`) so it never touches disk, argv, or shell history.
+        self._call(
+            ["secrets", "versions", "add", secret_name, "--data-file=-"],
+            data=secret_value,
+            sensitive=True,
+        )
+        # Grant least-privilege secretAccessor ONLY on this secret to Cloud Build service accounts.
+        sa_candidates: list[str] = []
+        if self.config.service_account:
+            sa_candidates.append(self.config.service_account)
+        if self.config.project_number and self.config.project_number.isdigit():
+            sa_candidates.append(f"{self.config.project_number}-compute@developer.gserviceaccount.com")
+            sa_candidates.append(f"{self.config.project_number}@cloudbuild.gserviceaccount.com")
+        for sa in dict.fromkeys(sa_candidates):
+            try:
+                self._call([
+                    "secrets", "add-iam-policy-binding", secret_name,
+                    f"--member=serviceAccount:{sa}",
+                    "--role=roles/secretmanager.secretAccessor",
+                ])
+            except GcloudError:
+                continue
+        return secret_name
 
 
 def service_location(description: dict) -> tuple[str, str, bool]:

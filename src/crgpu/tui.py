@@ -84,10 +84,10 @@ def set_catalog_factory(factory: Callable[[GlobalConfig], HuggingFaceCatalog] | 
     _CATALOG_FACTORY = factory
 
 
-def get_hf_catalog(config: GlobalConfig) -> HuggingFaceCatalog:
+def get_hf_catalog(config: GlobalConfig, *, hf_token: str | None = None) -> HuggingFaceCatalog:
     if _CATALOG_FACTORY is not None:
         return _CATALOG_FACTORY(config)
-    return HuggingFaceCatalog(proxy_url=config.proxy_url)
+    return HuggingFaceCatalog(proxy_url=config.proxy_url, hf_token=hf_token)
 
 
 def _sanitize_name(seed: str) -> str:
@@ -145,6 +145,64 @@ class ConfirmDeployScreen(ModalScreen[bool]):
         self.dismiss(True)
 
 
+class HfLoginScreen(ModalScreen[str | None]):
+    """Password-masked modal to configure HuggingFace Read Token (Keychain + Secret Manager)."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "取消"),
+    ]
+
+    def __init__(self, *, repo_hint: str = "", current_user: str = "") -> None:
+        super().__init__()
+        self._repo_hint = repo_hint
+        self._current_user = current_user
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="hf-login-dialog") as dlg:
+            dlg.border_title = "配置 HuggingFace 登录权限 (用于 🔒 Gated 模型)"
+            status_line = (
+                f"当前已登录账号: [bold green]@{escape_markup(self._current_user)}[/bold green]（可粘贴新 Token 覆盖）\n"
+                if self._current_user
+                else "当前状态: [yellow]未登录（带 🔒 标记的 Gated 模型需要 Read Token 才能下载）[/yellow]\n"
+            )
+            repo_line = (
+                f"2. 在目标模型页面点击 Agree 同意协议:\n   [bold cyan]https://huggingface.co/{escape_markup(self._repo_hint)}[/bold cyan]\n"
+                if self._repo_hint
+                else "2. 对任意带 🔒 的 Gated 模型，需先在其 HuggingFace 网页点击 Agree 同意协议\n"
+            )
+            yield Static(
+                status_line
+                + "\n1. 前往创建 Read 权限 Token:\n   [bold cyan]https://huggingface.co/settings/tokens[/bold cyan]\n"
+                + repo_line
+                + "\n[dim]Token 将写入本机 macOS Keychain 并通过标准输入同步至 GCP Secret Manager，绝不落盘明文。[/dim]",
+                id="hf-login-body",
+            )
+            yield Input(placeholder="粘贴 hf_... Read Token（输入已自动隐藏）", password=True, id="hf-token-input")
+            with Horizontal(id="hf-login-actions"):
+                yield Button("取消", id="btn-hf-cancel", compact=True)
+                yield Button("验证并保存", id="btn-hf-save", variant="success", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#hf-token-input", Input).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-hf-cancel")
+    def _on_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-hf-save")
+    def _on_save(self) -> None:
+        val = self.query_one("#hf-token-input", Input).value.strip()
+        self.dismiss(val if val else None)
+
+    @on(Input.Submitted, "#hf-token-input")
+    def _on_submit(self, event: Input.Submitted) -> None:
+        val = event.value.strip()
+        self.dismiss(val if val else None)
+
+
 class CrGpuApp(App[None]):
     """Full-screen keyboard-driven Textual TUI for Cloud Run GPU lifecycle & performance studio."""
 
@@ -163,6 +221,7 @@ class CrGpuApp(App[None]):
         Binding("g", "guard_once", "Guard"),
         Binding("r", "refresh_services", "Refresh"),
         Binding("/", "focus_search", "Search"),
+        Binding("h", "open_hf_login", "HF Auth"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -226,6 +285,13 @@ class CrGpuApp(App[None]):
                                 id="search-input",
                             )
                             yield Button("搜索", id="btn-search", variant="primary", compact=True)
+                            hf_btn_label = f"✓ HF:{cfg.hf_username[:8]}" if cfg.hf_token_secret_name and cfg.hf_username else ("✓ HF已授权" if cfg.hf_token_secret_name else "HF登录")
+                            yield Button(
+                                hf_btn_label,
+                                id="btn-hf-login",
+                                variant="success" if cfg.hf_token_secret_name else "default",
+                                compact=True,
+                            )
                         with Vertical(id="models-box") as mbox:
                             mbox.border_title = "1. 模型仓库 / 本地镜像（↑/↓ 选行）"
                             yield DataTable(id="models-table", cursor_type="row")
@@ -600,6 +666,72 @@ class CrGpuApp(App[None]):
         else:
             self._load_category(cat_key, live=True)
 
+    def _hf_token(self) -> str | None:
+        fn = getattr(self.engine, "get_hf_token", None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+        return None
+
+    def action_open_hf_login(self) -> None:
+        cfg = self.engine.load_config()
+        repo_hint = ""
+        if self._selected_item and self._selected_item.get("kind") == "hf":
+            m: CatalogModel = self._selected_item["model"]
+            if m.is_gated:
+                repo_hint = m.repo_id
+
+        def _on_token(token: str | None) -> None:
+            if token:
+                self._bg_configure_hf_auth(token)
+
+        self.push_screen(HfLoginScreen(repo_hint=repo_hint, current_user=cfg.hf_username), _on_token)
+
+    @on(Button.Pressed, "#btn-hf-login")
+    def _on_hf_login_btn(self) -> None:
+        self.action_open_hf_login()
+
+    @work(thread=True)
+    def _bg_configure_hf_auth(self, token: str) -> None:
+        self.call_from_thread(self._log, "[cyan]🔑 正在验证 HuggingFace Token 并同步至 Keychain 与 GCP Secret Manager...[/cyan]")
+        try:
+            res = self.engine.configure_hf_auth(
+                token,
+                on_progress=lambda m: self.call_from_thread(self._log, f"[dim]▸ {escape_markup(m)}[/dim]"),
+            )
+            user = str(res.get("username") or "user")
+            sec = str(res.get("secret_name") or "")
+            self.call_from_thread(
+                self._log,
+                f"[bold green]✓ HuggingFace 已登录 (@{escape_markup(user)}) · Secret Manager: {escape_markup(sec)}[/bold green]",
+            )
+            self.call_from_thread(self.notify, f"HuggingFace 已授权 (@{user})", timeout=5)
+            self.call_from_thread(self._refresh_hf_auth_ui)
+        except Exception as exc:
+            err = redact_text(str(exc))
+            self.call_from_thread(self._log, f"[red]✗ HF 授权失败: {escape_markup(err)}[/red]")
+            self.call_from_thread(self.notify, f"HF 授权失败: {err[:70]}", severity="error", timeout=6)
+
+    def _refresh_hf_auth_ui(self) -> None:
+        cfg = self.engine.load_config()
+        btn = self.query_one("#btn-hf-login", Button)
+        if cfg.hf_token_secret_name:
+            btn.label = f"✓ HF:{cfg.hf_username[:8]}" if cfg.hf_username else "✓ HF已授权"
+            btn.variant = "success"
+        else:
+            btn.label = "HF登录"
+            btn.variant = "default"
+        # Refresh gated badges in current table without losing selection
+        if self._studio_items:
+            tbl = self.query_one("#models-table", DataTable)
+            cur = tbl.cursor_row
+            self._render_studio_model_rows()
+            if 0 <= cur < len(self._studio_items):
+                tbl.move_cursor(row=cur)
+        self._refresh_deploy_telemetry()
+
     @on(Button.Pressed, "#btn-search")
     def _on_search_btn(self) -> None:
         q = self.query_one("#search-input", Input).value.strip()
@@ -626,7 +758,7 @@ class CrGpuApp(App[None]):
     def _load_category(self, cat_key: str, *, live: bool) -> None:
         cat = ModelCategory(cat_key)
         cfg = self.engine.load_config()
-        catalog = get_hf_catalog(cfg)
+        catalog = get_hf_catalog(cfg, hf_token=self._hf_token())
         if not live:
             models, _ = catalog.list_by_category(cat, limit=10, live=False)
             self._apply_studio_models(
@@ -638,7 +770,7 @@ class CrGpuApp(App[None]):
 
     @work(thread=True)
     def _bg_fetch_category(self, cat: ModelCategory) -> None:
-        catalog = get_hf_catalog(self.engine.load_config())
+        catalog = get_hf_catalog(self.engine.load_config(), hf_token=self._hf_token())
         models, live = catalog.list_by_category(cat, limit=10, live=True)
         tag = "实时+精选" if live else "离线精选"
         self.call_from_thread(
@@ -649,7 +781,7 @@ class CrGpuApp(App[None]):
 
     @work(thread=True)
     def _bg_search_hf(self, query: str) -> None:
-        catalog = get_hf_catalog(self.engine.load_config())
+        catalog = get_hf_catalog(self.engine.load_config(), hf_token=self._hf_token())
         try:
             models = catalog.search_models(query, limit=12)
             self.call_from_thread(
@@ -660,19 +792,30 @@ class CrGpuApp(App[None]):
         except Exception as exc:
             self.call_from_thread(self._log, f"[red]HF 搜索失败: {escape_markup(str(exc))}[/red]")
 
-    def _apply_studio_models(self, items: list[dict[str, Any]], title: str) -> None:
-        self._studio_items = items
-        self.query_one("#models-box", Vertical).border_title = f"① {title} ({len(items)} 项)"
+    def _render_studio_model_rows(self) -> None:
+        cfg = self.engine.load_config()
+        hf_ready = bool(cfg.hf_token_secret_name)
         tbl = self.query_one("#models-table", DataTable)
         tbl.clear()
-        for idx, item in enumerate(items):
+        for idx, item in enumerate(self._studio_items):
             if item["kind"] == "hf":
                 m: CatalogModel = item["model"]
-                heat = f"↓{format_count(m.downloads)}" if m.downloads else "⭐精选"
-                tbl.add_row(str(idx + 1), m.repo_id, heat, m.recommended_gpu, key=str(idx))
+                if m.is_gated:
+                    repo_label = f"🔒 {m.repo_id}"
+                    heat = "🔓已授权" if hf_ready else "🔒需登录"
+                else:
+                    repo_label = m.repo_id
+                    heat = f"↓{format_count(m.downloads)}" if m.downloads else "⭐精选"
+                tbl.add_row(str(idx + 1), repo_label, heat, m.recommended_gpu, key=str(idx))
             else:
                 gb = float(item.get("size_gb") or 0.0)
                 tbl.add_row(str(idx + 1), str(item.get("short_name", item["image"])), f"{gb:.1f} GB (AR)", "秒启", key=str(idx))
+
+    def _apply_studio_models(self, items: list[dict[str, Any]], title: str) -> None:
+        self._studio_items = items
+        self.query_one("#models-box", Vertical).border_title = f"① {title} ({len(items)} 项)"
+        self._render_studio_model_rows()
+        tbl = self.query_one("#models-table", DataTable)
         if items:
             tbl.move_cursor(row=0)
             self._select_studio_item(0)
@@ -715,7 +858,7 @@ class CrGpuApp(App[None]):
 
     @work(thread=True, exclusive=True)
     def _bg_inspect_ggufs(self, repo_id: str, default_gguf: str) -> None:
-        catalog = get_hf_catalog(self.engine.load_config())
+        catalog = get_hf_catalog(self.engine.load_config(), hf_token=self._hf_token())
         try:
             weights, mmprojs = catalog.inspect_repo_ggufs(repo_id)
             self.call_from_thread(self._apply_quants, repo_id, weights[:12], mmprojs, default_gguf)
@@ -830,6 +973,12 @@ class CrGpuApp(App[None]):
         mem_needed = preset.memory_gi + (0.5 if is_sidecar else 0.0)
         over_budget = est.max_total_usd_per_hour > cap + 1e-9
         over_quota = mem_needed > cfg.regional_memory_quota_gi + 1e-9
+        selected_model: CatalogModel | None = (
+            self._selected_item["model"]
+            if (self._selected_item and self._selected_item.get("kind") == "hf")
+            else None
+        )
+        gated_unauth = bool(selected_model and selected_model.is_gated and not cfg.hf_token_secret_name)
 
         blocked = ""
         if over_budget:
@@ -844,7 +993,15 @@ class CrGpuApp(App[None]):
         dry_btn = self.query_one("#btn-dry-run", Button)
         deploy_btn.disabled = self._deploy_in_progress or bool(blocked) or (self._selected_item is None)
         dry_btn.disabled = self._deploy_in_progress or bool(blocked) or (self._selected_item is None)
-        deploy_btn.label = "⏳ 构建部署中..." if self._deploy_in_progress else "构建并部署"
+        if self._deploy_in_progress:
+            deploy_btn.label = "⏳ 构建部署中..."
+            deploy_btn.variant = "default"
+        elif gated_unauth:
+            deploy_btn.label = "配置 HF 登录"
+            deploy_btn.variant = "warning"
+        else:
+            deploy_btn.label = "构建并部署"
+            deploy_btn.variant = "success"
 
         budget_line = (
             f"[bold red]✕ {blocked}[/bold red]"
@@ -855,16 +1012,20 @@ class CrGpuApp(App[None]):
         vram_tag = "充裕" if pred.vram_fit == "comfortable" else ("偏紧" if pred.vram_fit == "tight" else "OOM!")
         ar_monthly = max(0.0, weight_gb + mm_gb + 2.5 - 0.5) * 0.10
 
-        card.update(
-            "\n".join(
-                [
-                    f"[bold]预算守卫[/bold]  {budget_line}",
-                    f"[bold]生成速度[/bold]  [bold cyan]{pred.decode_tok_s_low:.0f}–{pred.decode_tok_s_high:.0f} tok/s[/bold cyan]  ·  Prefill ~{pred.prefill_tok_s_low:.0f}–{pred.prefill_tok_s_high:.0f}",
-                    f"[bold]显存预测[/bold]  [{vram_style}]{pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f} GiB [{_vram_bar(pred.vram_ratio)}] {vram_tag}[/{vram_style}]",
-                    f"[bold]冷启加载[/bold]  ~{pred.cold_load_sec:.0f}s (唤醒 ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s)  ·  AR ~${ar_monthly:.2f}/月",
-                ]
-            )
-        )
+        card_lines = [
+            f"[bold]预算守卫[/bold]  {budget_line}",
+            f"[bold]生成速度[/bold]  [bold cyan]{pred.decode_tok_s_low:.0f}–{pred.decode_tok_s_high:.0f} tok/s[/bold cyan]  ·  Prefill ~{pred.prefill_tok_s_low:.0f}–{pred.prefill_tok_s_high:.0f}",
+            f"[bold]显存预测[/bold]  [{vram_style}]{pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f} GiB [{_vram_bar(pred.vram_ratio)}] {vram_tag}[/{vram_style}]",
+            f"[bold]冷启加载[/bold]  ~{pred.cold_load_sec:.0f}s (唤醒 ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s)  ·  AR ~${ar_monthly:.2f}/月",
+        ]
+        if selected_model and selected_model.is_gated:
+            if cfg.hf_token_secret_name:
+                who = f"@{cfg.hf_username}" if cfg.hf_username else cfg.hf_token_secret_name
+                card_lines.append(f"[bold]模型授权[/bold]  [green]🔓 已配 HF ({escape_markup(who)}) · 请确认已在 HF 网页点 Agree[/green]")
+            else:
+                card_lines.append(f"[bold]模型授权[/bold]  [yellow]🔒 Gated 仓库 · 先点「HF登录」或运行 crgpu hf-login[/yellow]")
+
+        card.update("\n".join(card_lines))
 
     @on(Button.Pressed, "#btn-dry-run")
     def _on_dry_run_btn(self) -> None:
@@ -887,8 +1048,17 @@ class CrGpuApp(App[None]):
             self.notify(f"已拦截: {self._deploy_blocked_reason}", severity="error")
             self._log(f"[red]✕ 已拦截: {escape_markup(self._deploy_blocked_reason)}[/red]")
             return
-        name = _sanitize_name(self.query_one("#name-input", Input).value or "gpu-model")
         cfg = self.engine.load_config()
+        if (
+            not dry_run
+            and self._selected_item.get("kind") == "hf"
+            and self._selected_item["model"].is_gated
+            and not cfg.hf_token_secret_name
+        ):
+            self.notify("该模型需要 HuggingFace 登录权限，请先配置 Read Token。", severity="warning", timeout=4)
+            self.action_open_hf_login()
+            return
+        name = _sanitize_name(self.query_one("#name-input", Input).value or "gpu-model")
         cap = _parse_pos_float(self.query_one("#cap-input", Input).value, cfg.default_max_hourly_usd)
         zonal = self.query_one("#chk-zonal", Checkbox).value
         clean_gcs = self.query_one("#chk-clean-gcs", Checkbox).value

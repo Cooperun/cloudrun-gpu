@@ -973,6 +973,9 @@ def render_config_summary(cfg: GlobalConfig, *, saved_path: str = "") -> Panel:
         f"${cfg.default_max_hourly_usd:.2f}/h ({format_cny(cfg.default_max_hourly_usd)}/h)",
     )
     grid.add_row("区域内存配额", f"{cfg.regional_memory_quota_gi} GiB")
+    if cfg.hf_token_secret_name:
+        hf_user = f"@{cfg.hf_username} · " if cfg.hf_username else ""
+        grid.add_row("HuggingFace 授权", safe_markup(f"{hf_user}Secret Manager ({cfg.hf_token_secret_name})"))
     if cfg.post_deploy_hook or cfg.post_sleep_hook or cfg.post_wake_hook:
         hooks = [
             f"{k}={v}"
@@ -1050,9 +1053,15 @@ def render_catalog_table(
         else:
             heat = "⭐ 精选"
         gpu_style = "green" if m.recommended_gpu == "l4-24g" else ("cyan" if m.recommended_gpu == "rtx6000-48g" else "yellow")
+        is_gated = bool(getattr(m, "is_gated", False))
+        repo_cell: RenderableType = (
+            Text.assemble(("🔒 ", "yellow"), (m.repo_id, "bold"))
+            if is_gated
+            else safe_markup(m.repo_id)
+        )
         table.add_row(
             str(idx),
-            safe_markup(m.repo_id),
+            repo_cell,
             safe_markup(cat_label),
             heat,
             Text(m.recommended_gpu, style=gpu_style),

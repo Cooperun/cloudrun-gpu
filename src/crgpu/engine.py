@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from . import pricing
-from .auth import REDACTED, Keychain, generate_api_key, keychain_account, redact_secret, runner_api_key_env, service_key_ref
+from .auth import HF_TOKEN_REF, REDACTED, Keychain, generate_api_key, keychain_account, redact_secret, runner_api_key_env, service_key_ref
 from .contracts import (
     AuthError, AuthMode, BuildRequest, BuildResult, CostEstimate, CrGpuError, DeployRequest, DeployResult,
     GcloudError, GlobalConfig, GpuPreset, GuardTickResult, HourlyBudgetPolicy, ProgressCallback, RunnerType,
@@ -76,6 +76,85 @@ class CrGpuEngine:
             n_parallel=n_parallel,
             model_hint=model_hint,
         )
+
+    def get_hf_token(self) -> str | None:
+        """Read the user's HuggingFace token from macOS Keychain (never logged or persisted on disk)."""
+        try:
+            return self._keychain.get(HF_TOKEN_REF)
+        except AuthError:
+            return None
+
+    def hf_auth_status(self) -> dict[str, Any]:
+        """Return safe HuggingFace auth metadata (never includes the raw token)."""
+        cfg = self.load_config()
+        has_keychain = bool(self.get_hf_token())
+        secret_name = (cfg.hf_token_secret_name or "").strip()
+        return {
+            "configured": bool(secret_name),
+            "has_local_keychain": has_keychain,
+            "username": cfg.hf_username,
+            "secret_name": secret_name,
+            "keychain_ref": HF_TOKEN_REF,
+        }
+
+    def configure_hf_auth(
+        self,
+        token: str,
+        *,
+        secret_name: str = "crgpu-hf-token",
+        sync_gcp: bool = True,
+        on_progress: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        """Verify an HF token via whoami-v2, store in Keychain, and sync to GCP Secret Manager."""
+        cleaned = token.strip()
+        if not cleaned or len(cleaned) < 8:
+            raise AuthError("HuggingFace Token 不能为空（请从 https://huggingface.co/settings/tokens 获取 Read Token）。")
+
+        _progress(on_progress, "正在向 HuggingFace 验证 Token 身份...")
+        try:
+            with self._direct_client() as client:
+                resp = client.get(
+                    "https://huggingface.co/api/whoami-v2",
+                    headers={"Authorization": f"Bearer {cleaned}"},
+                    timeout=20,
+                )
+        except (httpx.HTTPError, ValueError):
+            raise AuthError("无法连接 HuggingFace 验证 Token（请检查网络或代理设置）。") from None
+
+        if resp.status_code != 200:
+            raise AuthError(f"HuggingFace Token 验证失败（HTTP {resp.status_code}），请确认 Token 有效且未过期。")
+        try:
+            info = resp.json()
+            username = str(info.get("name") or info.get("fullname") or "huggingface-user")
+        except ValueError:
+            username = "huggingface-user"
+
+        _progress(on_progress, f"身份验证通过 ({username})，正在安全写入 macOS Keychain...")
+        self._keychain.set(HF_TOKEN_REF, cleaned)
+
+        cfg = self.load_config()
+        cfg.hf_username = username
+        synced_secret = ""
+        if sync_gcp:
+            _progress(on_progress, f"正在通过标准输入同步至 GCP Secret Manager ({secret_name}) 并授权 Cloud Build...")
+            synced_secret = self._gcloud.sync_secret_manager(secret_name, cleaned)
+            cfg.hf_token_secret_name = synced_secret
+        self.save_config(cfg)
+        return {
+            "ok": True,
+            "username": username,
+            "keychain_ref": HF_TOKEN_REF,
+            "secret_name": synced_secret,
+            "gcp_synced": bool(synced_secret),
+        }
+
+    def clear_hf_auth(self) -> None:
+        """Remove local HF token from Keychain and clear HF metadata from config.toml."""
+        self._keychain.delete(HF_TOKEN_REF)
+        cfg = self.load_config()
+        cfg.hf_token_secret_name = ""
+        cfg.hf_username = ""
+        self.save_config(cfg)
 
     def _timestamp(self) -> str:
         return datetime.fromtimestamp(self._clock(), timezone.utc).isoformat()

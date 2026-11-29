@@ -118,6 +118,46 @@ ConfirmDeployScreen {
     margin-left: 1;
 }
 
+/* HuggingFace Login Modal */
+HfLoginScreen {
+    align: center middle;
+    background: rgba(2, 6, 23, 0.72);
+}
+
+#hf-login-dialog {
+    width: 74;
+    height: auto;
+    background: #1e293b;
+    border: round #38bdf8;
+    border-title-color: #38bdf8;
+    border-title-style: bold;
+    padding: 1 2;
+}
+
+#hf-login-body {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#hf-token-input {
+    margin-bottom: 1;
+}
+
+#hf-login-actions {
+    height: auto;
+    align: right middle;
+}
+
+#hf-login-actions Button {
+    margin-left: 1;
+}
+
+#btn-hf-login {
+    min-width: 9;
+    height: 3;
+    margin-left: 1;
+}
+
 /* Deploy Studio Two-Column Workspace */
 #deploy-split {
     height: 1fr;

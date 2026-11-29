@@ -13,6 +13,7 @@ from .contracts import AuthError, RunnerType
 _DEFAULT_NAMESPACE = "crgpu"
 _ENCODED_PREFIX = "crgpu:utf8:b64:"
 _LEGACY_ENCODED_PREFIX = "resman:utf8:b64:"
+HF_TOKEN_REF = "keychain://crgpu/api/hf-token"
 REDACTED = "<REDACTED_FROM_KEYCHAIN>"
 
 _REF_RE = re.compile(r"keychain://([a-z][a-z0-9_-]{1,31})/api/([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})")
@@ -106,3 +107,13 @@ class Keychain:
             raise AuthError("The API key exceeds the macOS Keychain command limit.")
         if self._call(["-i"], command=command).returncode:
             raise AuthError("Unable to write the API key to macOS Keychain.")
+
+    def delete(self, ref: str) -> bool:
+        namespace, account = parse_keychain_ref(ref)
+        service = f"{namespace}.api"
+        result = self._call(["delete-generic-password", "-s", service, "-a", account])
+        if result.returncode == 44:
+            return False
+        if result.returncode:
+            raise AuthError("Unable to remove the credential from macOS Keychain.")
+        return True

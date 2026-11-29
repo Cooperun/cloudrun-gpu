@@ -567,7 +567,8 @@ def catalog_cmd(
         _require_positive_int("--limit", limit)
         engine = get_engine()
         cfg = engine.load_config()
-        catalog = get_hf_catalog(cfg)
+        hf_tok = engine.get_hf_token() if hasattr(engine, "get_hf_token") else None
+        catalog = get_hf_catalog(cfg, hf_token=hf_tok)
         models, fetched_live = catalog.list_by_category(category, limit=limit, live=not offline)
 
         if json_output:
@@ -609,7 +610,8 @@ def search_cmd(
         _require_positive_int("--limit", limit)
         engine = get_engine()
         cfg = engine.load_config()
-        catalog = get_hf_catalog(cfg)
+        hf_tok = engine.get_hf_token() if hasattr(engine, "get_hf_token") else None
+        catalog = get_hf_catalog(cfg, hf_token=hf_tok)
         models = catalog.search_models(query, sort=sort, limit=limit)
 
         if json_output:
@@ -627,6 +629,110 @@ def search_cmd(
             get_console().print(
                 "[dim]💡 提示：运行 `crgpu ui --tab deploy` 按 `/` 可在全屏 TUI 中实时搜索并直接选量化部署。[/dim]"
             )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+@app.command("hf-login")
+def hf_login_cmd(
+    status: Annotated[
+        bool,
+        typer.Option("--status", help="仅查看当前 HuggingFace 登录授权状态（不输出明文 Token）。"),
+    ] = False,
+    logout: Annotated[
+        bool,
+        typer.Option("--logout", help="清除本地 Keychain 中的 HF Token 与配置引用。"),
+    ] = False,
+    token_stdin: Annotated[
+        bool,
+        typer.Option("--token-stdin", help="从标准输入读取 HF Token（避免明文进入 Shell 历史）。"),
+    ] = False,
+    secret_name: Annotated[
+        str,
+        typer.Option("--secret-name", help="GCP Secret Manager 密钥名称（默认 crgpu-hf-token）。"),
+    ] = "crgpu-hf-token",
+    sync_gcp: Annotated[
+        bool,
+        typer.Option("--sync-gcp/--no-sync-gcp", help="同步至 GCP Secret Manager 并授予 Cloud Build 读取权限（用于构建需授权的 Gated 模型）。"),
+    ] = True,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """配置 HuggingFace Read Token（存入 macOS Keychain + GCP Secret Manager，用于拉取需登录的 Gated GGUF 模型）。"""
+    try:
+        engine = get_engine()
+        if status:
+            info = engine.hf_auth_status()
+            if json_output:
+                _emit_json(info)
+                return
+            console = get_console()
+            if info["configured"]:
+                console.print(
+                    Panel(
+                        f"状态: [bold green]✓ 已配置云端与本地授权[/bold green]\n"
+                        f"账号: [bold cyan]{safe_markup(info['username'] or '(已验证)')}[/bold cyan]\n"
+                        f"本地 Keychain: [dim]{safe_markup(info['keychain_ref'])}[/dim]\n"
+                        f"GCP Secret Manager: [bold]{safe_markup(info['secret_name'])}[/bold]",
+                        title="HuggingFace 授权状态",
+                        border_style="green",
+                        expand=False,
+                    )
+                )
+            else:
+                console.print(
+                    Panel(
+                        "状态: [yellow]未配置 HuggingFace Token（仅可免密构建公开模型）[/yellow]\n"
+                        "运行 [bold cyan]crgpu hf-login[/bold cyan] 可安全绑定 Read Token 以拉取带 🔒 标记的 Gated 模型。",
+                        title="HuggingFace 授权状态",
+                        border_style="yellow",
+                        expand=False,
+                    )
+                )
+            return
+
+        if logout:
+            engine.clear_hf_auth()
+            if json_output:
+                _emit_json({"ok": True, "logged_out": True})
+            else:
+                get_console().print("[green]✓ 已清除本地 HuggingFace Token 与配置引用。[/green]")
+            return
+
+        if token_stdin:
+            raw_token = sys.stdin.read().strip()
+        else:
+            if not json_output:
+                get_console().print(
+                    "[dim]提示：请前往 https://huggingface.co/settings/tokens 创建 Read 权限 Token；"
+                    "若要构建 Gated 模型，还需先在对应模型网页点击 Agree 同意许可协议。[/dim]"
+                )
+            raw_token = typer.prompt("请粘贴 HuggingFace Read Token (输入已隐藏)", hide_input=True).strip()
+
+        res = engine.configure_hf_auth(
+            raw_token,
+            secret_name=secret_name,
+            sync_gcp=sync_gcp,
+            on_progress=_make_progress_printer(json_output=json_output),
+        )
+        if json_output:
+            _emit_json(res)
+            return
+        get_console().print(
+            Panel(
+                f"账号: [bold cyan]{safe_markup(res['username'])}[/bold cyan]\n"
+                f"本地 Keychain: [dim]{safe_markup(res['keychain_ref'])}[/dim]\n"
+                f"GCP Secret Manager: [bold green]{safe_markup(res['secret_name'] or '(未同步)')}[/bold green]\n"
+                "[dim]Cloud Build 将通过 availableSecrets.secretManager 注入 HF_TOKEN，YAML 与日志均零明文。[/dim]",
+                title="✅ HuggingFace 授权配置完成",
+                border_style="green",
+                expand=False,
+            )
+        )
     except typer.Exit:
         raise
     except Exception as exc:

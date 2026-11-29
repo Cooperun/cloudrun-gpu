@@ -291,3 +291,41 @@ def test_gcloud_prefers_valid_size_on_matching_row_and_ignores_attestation_fallb
     run.return_value = subprocess.CompletedProcess([], 0, json.dumps([index, manifest]), "")
     with pytest.raises(GcloudError, match="did not return an image size"):
         cloud.get_image_size_gb(record.image + ":q6k")
+
+
+def test_cloudbuild_yaml_wires_secret_manager_hf_token_without_plaintext(config):
+    config.hf_token_secret_name = "crgpu-hf-token"
+    req = BuildRequest(name="gated-model", hf_repo="org/Gated-GGUF", gguf_file="gated-Q6_K.gguf")
+    rendered = render_cloudbuild_yaml(req, config)
+    parsed = yaml.safe_load(rendered)
+    assert parsed["availableSecrets"]["secretManager"] == [
+        {
+            "versionName": f"projects/{config.project_id}/secrets/crgpu-hf-token/versions/latest",
+            "env": "HF_TOKEN",
+        }
+    ]
+    prepare = parsed["steps"][0]
+    assert prepare["secretEnv"] == ["HF_TOKEN"]
+    script = prepare["args"][1]
+    assert "Authorization: Bearer $${HF_TOKEN}" in script
+    assert "hf_" not in rendered
+
+
+def test_sync_secret_manager_pipes_token_via_stdin(config):
+    config.gcloud_bin = "fake-gcloud"
+    config.project_number = "123456789012"
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("input")))
+        if cmd[1:3] == ["secrets", "describe"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "NOT_FOUND")
+        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+    cloud = Gcloud(config, fake_run)
+    secret_name = cloud.sync_secret_manager("crgpu-hf-token", "hf_test_secret_value_12345")
+    assert secret_name == "crgpu-hf-token"
+    # Verify raw secret never appears in argv, only in stdin of `versions add`
+    assert all("hf_test_secret_value_12345" not in " ".join(c[0]) for c in calls)
+    add_calls = [c for c in calls if c[0][1:4] == ["secrets", "versions", "add"]]
+    assert len(add_calls) == 1 and add_calls[0][1] == "hf_test_secret_value_12345"

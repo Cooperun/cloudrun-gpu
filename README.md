@@ -98,6 +98,7 @@ crgpu
 | `Space` | 在 `Services` 表中勾选/取消勾选多个服务（`[✓]` / `[ ]`），配合 `s` 批量休眠 |
 | `w` / `s` / `t` / `g` / `r` | 对选中/勾选服务执行 **Wake / Sleep / Test / Guard / Refresh**（后台异步执行不卡界面） |
 | `/` | 任意页面直接跳到 `Deploy Studio` 搜索框，实时搜索 HuggingFace GGUF 仓库 |
+| `h` | 打开 HuggingFace 登录授权弹窗（配置 Read Token 解锁带 `🔒` 标记的 Gated 模型） |
 | `q` | 退出控制台（在输入框打字时自动屏蔽，不会误触退出） |
 
 ---
@@ -151,11 +152,13 @@ crgpu init \
   --yes
 ```
 
-### 2. 浏览/搜索开源模型与查看卡型价格 (`catalog` / `search` / `presets`)
+### 2. 浏览/搜索开源模型、配置 HF 登录与查看卡型价格 (`catalog` / `search` / `hf-login` / `presets`)
 
 ```bash
-crgpu catalog --category coding   # 按分类查看热门 GGUF（支持 --offline / --json）
+crgpu catalog --category coding   # 按分类查看热门 GGUF（带 🔒 标出需登录授权的 Gated 仓库）
 crgpu search qwen3                # 实时搜索 HuggingFace GGUF（支持 --sort downloads / --json）
+crgpu hf-login                    # 安全绑定 HF Read Token（存本机 Keychain + 同步 GCP Secret Manager，零明文）
+crgpu hf-login --status           # 查看当前 HuggingFace 登录与 Secret Manager 同步状态
 crgpu presets --max-hourly 2.0    # 查看全部 GPU 卡型小时单价与预算匹配（支持 --zonal / --json）
 ```
 

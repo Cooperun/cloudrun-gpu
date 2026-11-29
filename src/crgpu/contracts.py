@@ -143,6 +143,9 @@ class GlobalConfig:
     proxy_url: str = ""                   # e.g. "http://127.0.0.1:7890"
     regional_memory_quota_gi: int = 40    # us-central1 default quota
     billing_hard_cap_name: str = ""       # Optional GCP Billing hard spend cap label
+    # Optional HuggingFace auth metadata (NEVER stores plaintext tokens; token lives in Keychain + GCP Secret Manager)
+    hf_token_secret_name: str = ""        # e.g. "crgpu-hf-token" in GCP Secret Manager
+    hf_username: str = ""                 # Verified HuggingFace username (display only)
     # Generic lifecycle hooks (shell command/script path; receives safe CRGPU_* env vars, never raw keys)
     post_deploy_hook: str = ""
     post_wake_hook: str = ""

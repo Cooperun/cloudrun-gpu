@@ -108,7 +108,7 @@ def test_inspect_repo_ggufs_separates_weights_mmproj_and_filters_splits():
     assert mmprojs[0].path == "mmproj-model-bf16.gguf"
 
 
-def test_search_models_filters_gated_and_private_repos_by_default():
+def test_search_models_marks_gated_and_skips_private_repos():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
@@ -120,9 +120,13 @@ def test_search_models_filters_gated_and_private_repos_by_default():
         )
 
     cat = HuggingFaceCatalog(client_factory=_mock_client_factory(handler))
-    open_only = cat.search_models("model", limit=5)
+    # Default: shows gated repos clearly marked is_gated=True, skips private/disabled
+    default_models = cat.search_models("model", limit=5)
+    assert [m.repo_id for m in default_models] == ["org/Gated-Model-GGUF", "org/Open-Model-GGUF"]
+    assert default_models[0].is_gated is True
+    assert "需 HF 授权" in default_models[0].description
+    assert default_models[1].is_gated is False
+
+    # Opt-out filter still available when include_gated=False
+    open_only = cat.search_models("model", limit=5, include_gated=False)
     assert [m.repo_id for m in open_only] == ["org/Open-Model-GGUF"]
-    with_gated = cat.search_models("model", limit=5, include_gated=True)
-    assert [m.repo_id for m in with_gated] == ["org/Gated-Model-GGUF", "org/Open-Model-GGUF"]
-    assert with_gated[0].is_gated is True
-    assert with_gated[1].is_gated is False

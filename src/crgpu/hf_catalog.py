@@ -262,17 +262,20 @@ class HuggingFaceCatalog:
         self,
         *,
         proxy_url: str = "",
+        hf_token: str | None = None,
         timeout: float = 15.0,
         client_factory: Callable[..., httpx.Client] = httpx.Client,
     ) -> None:
         self.proxy_url = proxy_url
+        self.hf_token = (hf_token or "").strip()
         self.timeout = timeout
         self._client_factory = client_factory
 
     def _client(self) -> httpx.Client:
+        headers = {"Authorization": f"Bearer {self.hf_token}"} if self.hf_token else {}
         if self.proxy_url:
-            return self._client_factory(proxy=self.proxy_url, timeout=self.timeout, trust_env=False)
-        return self._client_factory(timeout=self.timeout)
+            return self._client_factory(proxy=self.proxy_url, timeout=self.timeout, trust_env=False, headers=headers)
+        return self._client_factory(timeout=self.timeout, headers=headers)
 
     def curated_for_category(self, category: ModelCategory) -> list[CatalogModel]:
         if category == ModelCategory.TRENDING:
@@ -293,7 +296,7 @@ class HuggingFaceCatalog:
         sort: str = "trendingScore",
         limit: int = 12,
         category_hint: ModelCategory | None = None,
-        include_gated: bool = False,
+        include_gated: bool = True,
     ) -> list[CatalogModel]:
         fetch_limit = max(1, min(limit + (0 if include_gated else 6), 30))
         params: dict[str, Any] = {
@@ -412,6 +415,7 @@ class HuggingFaceCatalog:
                             default_mmproj=item.default_mmproj,
                             recommended_gpu=item.recommended_gpu,
                             is_live=True,
+                            is_gated=lv.is_gated,
                         )
                     )
                 else:
