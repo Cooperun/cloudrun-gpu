@@ -98,7 +98,8 @@ crgpu
 | `Space` | 在 `Services` 表中勾选/取消勾选多个服务（`[✓]` / `[ ]`），配合 `s` 批量休眠 |
 | `w` / `s` / `t` / `g` / `r` | 对选中/勾选服务执行 **Wake / Sleep / Test / Guard / Refresh**（后台异步执行不卡界面） |
 | `/` | 任意页面直接跳到 `Deploy Studio` 搜索框，实时搜索 HuggingFace GGUF 仓库 |
-| `h` | 打开 HuggingFace 登录授权弹窗（配置 Read Token 解锁带 `🔒` 标记的 Gated 模型） |
+| `c` | 打开 **Google Cloud 鉴权与初始化引导**（检查登录/结算/API/AR、浏览器 OAuth 登录、一键建仓库） |
+| `h` | 打开 **HuggingFace 登录授权弹窗**（配置 Read Token 解锁带 `🔒` 标记的 Gated 模型） |
 | `q` | 退出控制台（在输入框打字时自动屏蔽，不会误触退出） |
 
 ---
@@ -136,13 +137,20 @@ crgpu predict --size-gb 3.19 --mmproj-gb 0.85 --gpu rtx6000-48g --json
 
 所有子命令均支持非交互参数及 `--json` 输出纯净、无 ANSI 转义字符的机器可读 JSON，便于脚本与 CI/CD 集成。
 
-### 1. 初始化全局配置 (`init`)
+### 1. Google Cloud 鉴权引导、环境体检与配置 (`gcp-login` / `doctor` / `init`)
 
 ```bash
-# 交互式初始化 ~/.config/crgpu/config.toml
-crgpu init
+# 首次使用强烈推荐：一键引导 Google 浏览器登录 -> 选择 GCP 项目 -> 开启必需 API 与 AR 仓库
+crgpu gcp-login
 
-# 非交互式一键初始化（可附带自定义 post_deploy_hook）
+# 远程 SSH 无浏览器环境
+crgpu gcp-login --no-browser
+
+# 随时一键检查 gcloud / Google 账号 / 项目结算 / API / AR / HF 授权是否全部就绪
+crgpu doctor
+crgpu doctor --json
+
+# 或手动初始化/调整 ~/.config/crgpu/config.toml（含可选 post_deploy_hook）
 crgpu init \
   --project my-gcp-project \
   --region us-central1 \

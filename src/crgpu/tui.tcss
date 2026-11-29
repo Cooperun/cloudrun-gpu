@@ -158,6 +158,51 @@ HfLoginScreen {
     margin-left: 1;
 }
 
+/* GCP Auth & Setup Guide Modal */
+GcpSetupScreen {
+    align: center middle;
+    background: rgba(2, 6, 23, 0.75);
+}
+
+#gcp-setup-dialog {
+    width: 82;
+    height: auto;
+    background: #1e293b;
+    border: round #38bdf8;
+    border-title-color: #38bdf8;
+    border-title-style: bold;
+    padding: 1 2;
+}
+
+#gcp-doctor-body {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#gcp-project-row {
+    height: 3;
+    layout: horizontal;
+    margin-bottom: 1;
+}
+
+#gcp-project-input {
+    width: 2fr;
+    margin-right: 1;
+}
+
+#gcp-region-input {
+    width: 1fr;
+}
+
+#gcp-setup-actions {
+    height: auto;
+    align: right middle;
+}
+
+#gcp-setup-actions Button {
+    margin-left: 1;
+}
+
 /* Deploy Studio Two-Column Workspace */
 #deploy-split {
     height: 1fr;

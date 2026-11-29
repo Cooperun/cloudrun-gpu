@@ -455,3 +455,33 @@ def test_configure_and_clear_hf_auth_stores_zero_plaintext_on_disk(setup, tmp_pa
     engine.clear_hf_auth()
     keychain.delete.assert_called_once_with("keychain://crgpu/api/hf-token")
     assert engine.load_config().hf_token_secret_name == ""
+
+
+def test_gcp_doctor_and_bootstrap_guides_unauthenticated_and_ready_states(setup):
+    engine, gcloud, *_ = setup
+    # 1. Fresh/unauthenticated state -> ok=False with actionable auth & project guidance
+    gcloud.resolve_binary.return_value = "/usr/local/bin/gcloud"
+    gcloud.active_account.return_value = ""
+    report_unauth = engine.gcp_doctor()
+    assert report_unauth.ok is False
+    by_key = {c.key: c for c in report_unauth.checks}
+    assert by_key["auth"].status == "fail" and "gcp-login" in by_key["auth"].hint
+
+    # 2. Bootstrap enables APIs, creates AR repos, and persists auto-detected project metadata
+    gcloud.describe_project.return_value = {"projectId": "prod-gpu-1", "projectNumber": "9988776655"}
+    gcloud.ensure_ar_repo.side_effect = [True, True]
+    boot = engine.bootstrap_gcp(project_id="prod-gpu-1", region="us-central1")
+    assert boot["ok"] is True
+    assert boot["project_number"] == "9988776655"
+    assert boot["created_ar_repos"] == ["crgpu-models", "ghcr-proxy"]
+    assert engine.load_config().service_account == "9988776655-compute@developer.gserviceaccount.com"
+
+    # 3. Healthy doctor check -> ok=True
+    gcloud.active_account.return_value = "dev@example.com"
+    gcloud.is_billing_enabled.return_value = True
+    gcloud.list_enabled_services.return_value = {"run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com", "secretmanager.googleapis.com"}
+    gcloud.list_ar_repo_names.return_value = {"crgpu-models", "ghcr-proxy"}
+    report_ok = engine.gcp_doctor()
+    assert report_ok.ok is True
+    assert report_ok.active_account == "dev@example.com"
+    assert report_ok.missing_apis == [] and report_ok.missing_ar_repos == []

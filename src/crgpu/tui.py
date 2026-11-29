@@ -203,6 +203,113 @@ class HfLoginScreen(ModalScreen[str | None]):
         self.dismiss(val if val else None)
 
 
+class GcpSetupScreen(ModalScreen[tuple[str, str, str] | None]):
+    """Interactive GCP authentication, project binding, and API/AR bootstrap guide modal."""
+
+    BINDINGS = [
+        Binding("escape", "close", "关闭"),
+    ]
+
+    def __init__(self, engine: CrGpuEngineProtocol) -> None:
+        super().__init__()
+        self._engine = engine
+
+    def compose(self) -> ComposeResult:
+        cfg = self._engine.load_config()
+        with Vertical(id="gcp-setup-dialog") as dlg:
+            dlg.border_title = "Google Cloud 鉴权与环境初始化引导"
+            yield Static("[dim]正在检查 gcloud / Google 登录 / GCP Project / 结算 / API / AR 状态...[/dim]", id="gcp-doctor-body")
+            with Horizontal(id="gcp-project-row"):
+                yield Input(
+                    value="" if cfg.project_id == "my-gcp-project" else cfg.project_id,
+                    placeholder="GCP Project ID（留空可登录后自动探测）",
+                    id="gcp-project-input",
+                )
+                yield Input(value=cfg.region or "us-central1", placeholder="区域 (us-central1)", id="gcp-region-input")
+            with Horizontal(id="gcp-setup-actions"):
+                yield Button("Google 浏览器登录", id="btn-gcp-login", variant="primary", compact=True)
+                yield Button("一键初始化 API/AR", id="btn-gcp-bootstrap", variant="success", compact=True)
+                yield Button("刷新检查", id="btn-gcp-recheck", compact=True)
+                yield Button("关闭", id="btn-gcp-close", compact=True)
+
+    def on_mount(self) -> None:
+        self._run_doctor()
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-gcp-close")
+    def _on_close(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-gcp-recheck")
+    def _on_recheck(self) -> None:
+        self.query_one("#gcp-doctor-body", Static).update("[dim]正在重新检查 GCP 鉴权与环境...[/dim]")
+        self._run_doctor()
+
+    @on(Button.Pressed, "#btn-gcp-login")
+    def _on_login(self) -> None:
+        proj = self.query_one("#gcp-project-input", Input).value.strip()
+        reg = self.query_one("#gcp-region-input", Input).value.strip() or "us-central1"
+        self.dismiss(("login", proj, reg))
+
+    @on(Button.Pressed, "#btn-gcp-bootstrap")
+    def _on_bootstrap(self) -> None:
+        proj = self.query_one("#gcp-project-input", Input).value.strip()
+        reg = self.query_one("#gcp-region-input", Input).value.strip() or "us-central1"
+        self.dismiss(("bootstrap", proj, reg))
+
+    @work(thread=True, exclusive=True)
+    def _run_doctor(self) -> None:
+        fn = getattr(self._engine, "gcp_doctor", None)
+        if not callable(fn):
+            self.app.call_from_thread(
+                self.query_one("#gcp-doctor-body", Static).update,
+                "[yellow]当前引擎未实现在线 GCP 诊断，请运行 crgpu gcp-login 或 crgpu doctor。[/yellow]",
+            )
+            return
+        try:
+            report = fn()
+            suggested_project = ""
+            if report.active_account and (not report.project_id or report.project_id == "my-gcp-project"):
+                list_fn = getattr(self._engine, "list_gcp_projects", None)
+                if callable(list_fn):
+                    try:
+                        projs = list_fn(limit=5)
+                        if projs:
+                            suggested_project = projs[0]["project_id"]
+                    except Exception:
+                        pass
+            self.app.call_from_thread(self._render_report, report, suggested_project)
+        except Exception as exc:
+            self.app.call_from_thread(
+                self.query_one("#gcp-doctor-body", Static).update,
+                f"[red]检查失败: {escape_markup(redact_text(str(exc)))}[/red]",
+            )
+
+    def _render_report(self, report: Any, suggested_project: str) -> None:
+        lines: list[str] = []
+        for chk in report.checks:
+            if chk.status == "ok":
+                icon = "[bold green]✓[/bold green]"
+            elif chk.status == "warn":
+                icon = "[bold yellow]![/bold yellow]"
+            else:
+                icon = "[bold red]✕[/bold red]"
+            line = f"{icon} [bold]{escape_markup(chk.label)}[/bold]: {escape_markup(chk.detail)}"
+            lines.append(line)
+            if chk.status != "ok" and chk.hint:
+                lines.append(f"    [dim]↳ {escape_markup(chk.hint)}[/dim]")
+        if report.ok:
+            lines.append("\n[bold green]✓ Google Cloud 鉴权与基础设施已就绪，可直接构建部署 GPU 模型！[/bold green]")
+        else:
+            lines.append("\n[yellow]引导：先点「Google 浏览器登录」完成 OAuth，再填 Project ID 点「一键初始化 API/AR」。[/yellow]")
+        self.query_one("#gcp-doctor-body", Static).update("\n".join(lines))
+        proj_input = self.query_one("#gcp-project-input", Input)
+        if not proj_input.value.strip() and suggested_project:
+            proj_input.value = suggested_project
+
+
 class CrGpuApp(App[None]):
     """Full-screen keyboard-driven Textual TUI for Cloud Run GPU lifecycle & performance studio."""
 
@@ -221,6 +328,7 @@ class CrGpuApp(App[None]):
         Binding("g", "guard_once", "Guard"),
         Binding("r", "refresh_services", "Refresh"),
         Binding("/", "focus_search", "Search"),
+        Binding("c", "open_gcp_setup", "GCP Auth"),
         Binding("h", "open_hf_login", "HF Auth"),
         Binding("q", "quit", "Quit"),
     ]
@@ -489,8 +597,13 @@ class CrGpuApp(App[None]):
         total_gb = sum(s.record.storage_gb for s in self._statuses)
         monthly = max(0.0, total_gb - 0.5) * 0.10 if total_gb > 0 else 0.0
         hooks_note = "Hooks: 已配置" if (cfg.post_deploy_hook or cfg.gateway_type != "none") else "Hooks: 纯净模式"
+        proj_display = (
+            "[bold yellow]⚠ 未绑定GCP项目(按c鉴权)[/bold yellow]"
+            if (not cfg.project_id or cfg.project_id == "my-gcp-project")
+            else f"[bold cyan]{escape_markup(cfg.project_id)}[/bold cyan] ({escape_markup(cfg.region)})"
+        )
         self.query_one("#kpi-bar", Static).update(
-            f"[bold cyan]{escape_markup(cfg.project_id)}[/bold cyan] ({escape_markup(cfg.region)})  │  "
+            f"{proj_display}  │  "
             f"默认上限 [bold green]${cfg.default_max_hourly_usd:.2f}/h[/bold green]  │  "
             f"配额 [bold]{cfg.regional_memory_quota_gi} GiB[/bold]  │  "
             f"服务 [bold]{len(self._statuses)}[/bold] (在线 {running} / 休眠 {sleeping})  │  "
@@ -674,6 +787,56 @@ class CrGpuApp(App[None]):
             except Exception:
                 return None
         return None
+
+    def action_open_gcp_setup(self) -> None:
+        def _on_action(choice: tuple[str, str, str] | None) -> None:
+            if not choice:
+                return
+            action, proj, reg = choice
+            if action == "login":
+                login_fn = getattr(self.engine, "gcp_interactive_login", None)
+                if not callable(login_fn):
+                    self.notify("请在终端运行 crgpu gcp-login 完成 Google 登录。", severity="warning")
+                    return
+                try:
+                    with self.suspend():
+                        rc = login_fn(no_browser=False)
+                except Exception as exc:
+                    self._log(f"[red]✗ 启动 gcloud auth login 失败: {escape_markup(redact_text(str(exc)))}[/red]")
+                    return
+                if rc == 0:
+                    self._log("[green]✓ Google Cloud 浏览器登录成功！[/green]")
+                    self.notify("Google Cloud 登录成功", timeout=4)
+                else:
+                    self._log(f"[yellow]⚠ gcloud auth login 退出码 {rc}。[/yellow]")
+                # Re-open modal refreshed so user can pick project & bootstrap immediately
+                self.call_after_refresh(self.action_open_gcp_setup)
+            elif action == "bootstrap":
+                self._bg_bootstrap_gcp(proj, reg)
+
+        self.push_screen(GcpSetupScreen(self.engine), _on_action)
+
+    @work(thread=True)
+    def _bg_bootstrap_gcp(self, project_id: str, region: str) -> None:
+        self.call_from_thread(self._log, f"[cyan]☁️ 正在初始化 GCP 项目 ({escape_markup(project_id or '当前配置')} · {escape_markup(region)})...[/cyan]")
+        try:
+            res = self.engine.bootstrap_gcp(
+                project_id=project_id or None,
+                region=region or None,
+                on_progress=lambda m: self.call_from_thread(self._log, f"[dim]▸ {escape_markup(m)}[/dim]"),
+            )
+            created = ", ".join(res.get("created_ar_repos") or []) or "均已存在"
+            self.call_from_thread(
+                self._log,
+                f"[bold green]✓ GCP 项目初始化完成: {escape_markup(res['project_id'])} ({escape_markup(res['region'])}) · AR 仓库: {escape_markup(created)}[/bold green]",
+            )
+            self.call_from_thread(self.notify, f"GCP 环境就绪: {res['project_id']}", timeout=5)
+            self.call_from_thread(self._update_kpi_bar)
+            self.call_from_thread(self._refresh_deploy_telemetry)
+        except Exception as exc:
+            err = redact_text(str(exc))
+            self.call_from_thread(self._log, f"[red]✗ GCP 初始化失败: {escape_markup(err)}[/red]")
+            self.call_from_thread(self.notify, f"GCP 初始化失败: {err[:70]}", severity="error", timeout=6)
 
     def action_open_hf_login(self) -> None:
         cfg = self.engine.load_config()
@@ -978,6 +1141,7 @@ class CrGpuApp(App[None]):
             if (self._selected_item and self._selected_item.get("kind") == "hf")
             else None
         )
+        gcp_unconfigured = (not cfg.project_id) or cfg.project_id == "my-gcp-project"
         gated_unauth = bool(selected_model and selected_model.is_gated and not cfg.hf_token_secret_name)
 
         blocked = ""
@@ -996,6 +1160,9 @@ class CrGpuApp(App[None]):
         if self._deploy_in_progress:
             deploy_btn.label = "⏳ 构建部署中..."
             deploy_btn.variant = "default"
+        elif gcp_unconfigured:
+            deploy_btn.label = "配置 GCP 鉴权"
+            deploy_btn.variant = "warning"
         elif gated_unauth:
             deploy_btn.label = "配置 HF 登录"
             deploy_btn.variant = "warning"
@@ -1018,6 +1185,8 @@ class CrGpuApp(App[None]):
             f"[bold]显存预测[/bold]  [{vram_style}]{pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f} GiB [{_vram_bar(pred.vram_ratio)}] {vram_tag}[/{vram_style}]",
             f"[bold]冷启加载[/bold]  ~{pred.cold_load_sec:.0f}s (唤醒 ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s)  ·  AR ~${ar_monthly:.2f}/月",
         ]
+        if gcp_unconfigured:
+            card_lines.append("[bold]云端鉴权[/bold]  [yellow]! 尚未绑定 GCP 项目 · 按 c 打开 Google 鉴权引导或运行 crgpu gcp-login[/yellow]")
         if selected_model and selected_model.is_gated:
             if cfg.hf_token_secret_name:
                 who = f"@{cfg.hf_username}" if cfg.hf_username else cfg.hf_token_secret_name
@@ -1049,6 +1218,10 @@ class CrGpuApp(App[None]):
             self._log(f"[red]✕ 已拦截: {escape_markup(self._deploy_blocked_reason)}[/red]")
             return
         cfg = self.engine.load_config()
+        if not dry_run and (not cfg.project_id or cfg.project_id == "my-gcp-project"):
+            self.notify("尚未绑定 Google Cloud 项目，请先完成 GCP 鉴权引导。", severity="warning", timeout=4)
+            self.action_open_gcp_setup()
+            return
         if (
             not dry_run
             and self._selected_item.get("kind") == "hf"

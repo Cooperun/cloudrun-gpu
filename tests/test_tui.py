@@ -15,6 +15,8 @@ from crgpu.contracts import (
     BuildResult,
     DeployRequest,
     DeployResult,
+    GcpDoctorCheck,
+    GcpDoctorReport,
     GlobalConfig,
     GuardTickResult,
     HourlyBudgetPolicy,
@@ -148,6 +150,35 @@ class FakeTuiEngine:
         self.build_calls: list[BuildRequest] = []
         self.deploy_calls: list[DeployRequest] = []
         self.hf_tokens: list[str] = []
+        self.bootstrap_calls: list[tuple[str | None, str | None]] = []
+
+    def gcp_doctor(self):
+        return GcpDoctorReport(
+            ok=True,
+            gcloud_path="/usr/local/bin/gcloud",
+            active_account="dev@example.com",
+            project_id=self.config.project_id,
+            project_number="123456789012",
+            region=self.config.region,
+            billing_enabled=True,
+            checks=[
+                GcpDoctorCheck("gcloud", "Google Cloud CLI", "ok", "/usr/local/bin/gcloud"),
+                GcpDoctorCheck("auth", "Google 账号鉴权", "ok", "dev@example.com"),
+                GcpDoctorCheck("project", "GCP Project", "ok", f"{self.config.project_id} ({self.config.region})"),
+                GcpDoctorCheck("billing", "GCP 结算账号", "ok", "已启用结算"),
+                GcpDoctorCheck("apis", "必需云端 API", "ok", "Cloud Run / Cloud Build / AR 均已开启"),
+                GcpDoctorCheck("ar_repos", "AR 镜像与代理仓库", "ok", "crgpu-models & ghcr-proxy"),
+                GcpDoctorCheck("hf_auth", "HuggingFace 授权 (可选)", "warn", "未配置", "按 h 配置"),
+            ],
+        )
+
+    def bootstrap_gcp(self, *, project_id=None, region=None, on_progress=None):
+        self.bootstrap_calls.append((project_id, region))
+        if project_id:
+            self.config.project_id = project_id
+        if region:
+            self.config.region = region
+        return {"ok": True, "project_id": self.config.project_id, "region": self.config.region, "created_ar_repos": ["crgpu-models"]}
 
     def get_hf_token(self):
         return self.hf_tokens[-1] if self.hf_tokens else None
@@ -376,6 +407,16 @@ def test_tui_services_multiselect_sleep_and_deploy_studio_telemetry():
             assert app.query_one("#main-tabs", TabbedContent).active == "tab-matrix"
             xtbl = app.query_one("#matrix-table", DataTable)
             assert xtbl.row_count == 3
+
+            # Press c -> opens GCP Auth & Setup guide modal, runs doctor, and bootstrap works
+            await pilot.press("c")
+            await pilot.pause(0.2)
+            assert "dev@example.com" in str(app.screen.query_one("#gcp-doctor-body", Static).render())
+            app.screen.query_one("#gcp-project-input", Input).value = "new-gcp-proj"
+            await pilot.click("#btn-gcp-bootstrap")
+            await pilot.pause(0.2)
+            assert engine.bootstrap_calls == [("new-gcp-proj", "us-central1")]
+            assert engine.config.project_id == "new-gcp-proj"
 
     try:
         asyncio.run(_run())

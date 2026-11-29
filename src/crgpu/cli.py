@@ -48,6 +48,7 @@ from crgpu.ui import (
     render_config_summary,
     render_deploy_plan,
     render_deploy_result,
+    render_doctor_report,
     render_error,
     render_guard_ticks,
     render_performance_table,
@@ -733,6 +734,133 @@ def hf_login_cmd(
                 expand=False,
             )
         )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+@app.command("doctor")
+def doctor_cmd(
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """一键检查 Google Cloud 鉴权、项目结算、必需 API、AR 仓库与 HuggingFace 授权状态。"""
+    try:
+        engine = get_engine()
+        report = engine.gcp_doctor()
+        if json_output:
+            _emit_json(report)
+            return
+        get_console().print(render_doctor_report(report))
+        if not report.ok:
+            raise typer.Exit(code=EXIT_ERROR)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+@app.command("gcp-login")
+def gcp_login_cmd(
+    project: Annotated[
+        str | None,
+        typer.Option("--project", help="指定要绑定的 GCP Project ID（留空时交互列出你的项目供选择）。"),
+    ] = None,
+    region: Annotated[
+        str | None,
+        typer.Option("--region", help="GCP 区域（默认 us-central1，RTX Pro 6000 / L4 支持最全）。"),
+    ] = None,
+    bootstrap: Annotated[
+        bool,
+        typer.Option("--bootstrap/--no-bootstrap", help="自动开启 Cloud Run / Cloud Build / AR / Secret Manager API 并创建缺失仓库。"),
+    ] = True,
+    reauth: Annotated[
+        bool,
+        typer.Option("--reauth", help="即使已登录，也强制重新打开 Google 浏览器登录切换账号。"),
+    ] = False,
+    no_browser: Annotated[
+        bool,
+        typer.Option("--no-browser", help="远程 SSH / 无浏览器环境使用 --no-launch-browser 粘贴授权码登录。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """引导完成 Google Cloud 账号登录、选择 GCP Project，并一键初始化所需 API 与 Artifact Registry。"""
+    try:
+        engine = get_engine()
+        cfg = engine.load_config()
+        console = get_console()
+
+        # 1. Check gcloud CLI & active account
+        report = engine.gcp_doctor()
+        if not report.gcloud_path:
+            raise GcloudError(
+                "未检测到 gcloud CLI。请先安装：\n"
+                "  macOS: brew install --cask google-cloud-sdk\n"
+                "  官方安装文档: https://cloud.google.com/sdk/docs/install"
+            )
+
+        if reauth or not report.active_account:
+            if json_output:
+                raise AuthError("尚未登录 Google Cloud 账号，请在交互终端运行 `crgpu gcp-login` 或 `gcloud auth login`。")
+            console.print("[cyan]▸ 正在启动 Google Cloud 官方 OAuth 登录（将在浏览器打开授权页）...[/cyan]")
+            rc = engine.gcp_interactive_login(no_browser=no_browser)
+            if rc != 0:
+                raise AuthError(f"gcloud auth login 未成功完成（退出码 {rc}）。")
+
+        # 2. Pick or validate GCP project
+        chosen_project = (project or "").strip()
+        if not chosen_project:
+            if cfg.project_id and cfg.project_id != "my-gcp-project" and json_output:
+                chosen_project = cfg.project_id
+            else:
+                projects = engine.list_gcp_projects(limit=20)
+                if not projects:
+                    raise CrGpuError(
+                        "当前 Google 账号下未发现可用 GCP 项目。请先前往 https://console.cloud.google.com/projectcreate 创建项目并绑定结算账号。"
+                    )
+                if json_output or len(projects) == 1:
+                    chosen_project = projects[0]["project_id"]
+                else:
+                    console.print("\n[bold cyan]可用 GCP 项目列表：[/bold cyan]")
+                    default_idx = 1
+                    for idx, item in enumerate(projects, start=1):
+                        mark = " (当前)" if item["project_id"] == cfg.project_id else ""
+                        if mark:
+                            default_idx = idx
+                        console.print(
+                            f"  [bold]{idx}.[/bold] {safe_markup(item['project_id'])} "
+                            f"[dim]({safe_markup(item['name'])} · #{safe_markup(item['project_number'])}){mark}[/dim]"
+                        )
+                    choice = typer.prompt("请输入项目编号或 Project ID", default=str(default_idx)).strip()
+                    if choice.isdigit() and 1 <= int(choice) <= len(projects):
+                        chosen_project = projects[int(choice) - 1]["project_id"]
+                    else:
+                        chosen_project = choice
+
+        chosen_region = (region or cfg.region or "us-central1").strip()
+        boot_info: dict[str, Any] = {}
+        if bootstrap:
+            boot_info = engine.bootstrap_gcp(
+                project_id=chosen_project,
+                region=chosen_region,
+                on_progress=_make_progress_printer(json_output=json_output),
+            )
+        else:
+            cfg.project_id = chosen_project
+            cfg.region = chosen_region
+            engine.save_config(cfg)
+
+        final_report = engine.gcp_doctor()
+        if json_output:
+            _emit_json({"ok": final_report.ok, "bootstrap": boot_info, "doctor": final_report})
+            return
+        console.print(render_doctor_report(final_report))
     except typer.Exit:
         raise
     except Exception as exc:

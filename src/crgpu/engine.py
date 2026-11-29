@@ -20,8 +20,9 @@ from . import pricing
 from .auth import HF_TOKEN_REF, REDACTED, Keychain, generate_api_key, keychain_account, redact_secret, runner_api_key_env, service_key_ref
 from .contracts import (
     AuthError, AuthMode, BuildRequest, BuildResult, CostEstimate, CrGpuError, DeployRequest, DeployResult,
-    GcloudError, GlobalConfig, GpuPreset, GuardTickResult, HourlyBudgetPolicy, ProgressCallback, RunnerType,
-    RuntimeState, ServiceNotFoundError, ServiceRecord, ServiceStatus, SleepResult, TestResult, WakeResult,
+    GcloudError, GcpDoctorCheck, GcpDoctorReport, GlobalConfig, GpuPreset, GuardTickResult, HourlyBudgetPolicy,
+    ProgressCallback, RunnerType, RuntimeState, ServiceNotFoundError, ServiceRecord, ServiceStatus, SleepResult,
+    TestResult, WakeResult,
 )
 from .gcloud import (
     PROXY_KEY_ENV, Gcloud, build_image_uri, render_cloudbuild_yaml, render_cloudrun_service_yaml,
@@ -155,6 +156,272 @@ class CrGpuEngine:
         cfg.hf_token_secret_name = ""
         cfg.hf_username = ""
         self.save_config(cfg)
+
+    def gcp_interactive_login(self, *, no_browser: bool = False) -> int:
+        """Launch official `gcloud auth login` interactively in the terminal."""
+        return self._gcloud.run_interactive_login(no_browser=no_browser)
+
+    def list_gcp_projects(self, *, limit: int = 20) -> list[dict[str, str]]:
+        """List accessible GCP projects for the currently logged-in Google account."""
+        return self._gcloud.list_projects(limit=limit)
+
+    def gcp_doctor(self) -> GcpDoctorReport:
+        """Run a read-only readiness & authentication audit for GCP + optional HuggingFace."""
+        cfg = self.load_config()
+        checks: list[GcpDoctorCheck] = []
+        gcloud_path = self._gcloud.resolve_binary()
+        active_account = ""
+        project_id = (cfg.project_id or "").strip()
+        project_number = (cfg.project_number or "").strip()
+        billing_enabled: bool | None = None
+        missing_apis: list[str] = []
+        missing_ar_repos: list[str] = []
+
+        # 1. gcloud CLI presence
+        if gcloud_path:
+            checks.append(GcpDoctorCheck("gcloud", "Google Cloud CLI", "ok", gcloud_path))
+        else:
+            checks.append(
+                GcpDoctorCheck(
+                    "gcloud",
+                    "Google Cloud CLI",
+                    "fail",
+                    "未检测到 gcloud 命令",
+                    "macOS: brew install --cask google-cloud-sdk  或运行 crgpu init --gcloud-bin <路径>",
+                )
+            )
+            return GcpDoctorReport(
+                ok=False, gcloud_path="", active_account="", project_id=project_id,
+                project_number=project_number, region=cfg.region, billing_enabled=None,
+                missing_apis=[], missing_ar_repos=[], checks=checks,
+            )
+
+        # 2. Active Google account auth
+        try:
+            active_account = self._gcloud.active_account()
+        except GcloudError as exc:
+            checks.append(GcpDoctorCheck("auth", "Google 账号鉴权", "fail", f"无法检查登录态 ({exc})", "运行 crgpu gcp-login"))
+            active_account = ""
+        else:
+            if active_account:
+                checks.append(GcpDoctorCheck("auth", "Google 账号鉴权", "ok", active_account))
+            else:
+                checks.append(
+                    GcpDoctorCheck(
+                        "auth",
+                        "Google 账号鉴权",
+                        "fail",
+                        "尚未登录 Google Cloud 账号",
+                        "运行 crgpu gcp-login（或在 TUI 按 c 点击「Google 浏览器登录」）",
+                    )
+                )
+
+        # 3. Project selection & validity
+        is_placeholder = (not project_id) or project_id == "my-gcp-project"
+        project_ok = False
+        if not active_account:
+            checks.append(GcpDoctorCheck("project", "GCP Project", "warn", f"{project_id or '(未设置)'}（待登录后校验）", "请先完成 Google 登录"))
+        elif is_placeholder:
+            checks.append(
+                GcpDoctorCheck(
+                    "project",
+                    "GCP Project",
+                    "fail",
+                    f"仍为默认占位值 ({project_id or '空'})",
+                    "运行 crgpu gcp-login 选择真实项目，或 crgpu init --project <PROJECT_ID>",
+                )
+            )
+        else:
+            try:
+                proj = self._gcloud.describe_project(project_id)
+            except GcloudError:
+                proj = None
+            if proj and proj.get("projectId"):
+                project_ok = True
+                project_number = str(proj.get("projectNumber") or project_number)
+                checks.append(
+                    GcpDoctorCheck(
+                        "project",
+                        "GCP Project",
+                        "ok",
+                        f"{project_id} (#{project_number} · {cfg.region})",
+                    )
+                )
+            else:
+                checks.append(
+                    GcpDoctorCheck(
+                        "project",
+                        "GCP Project",
+                        "fail",
+                        f"无权访问或不存在项目 {project_id}",
+                        "运行 crgpu gcp-login 重新选择你有权限的 GCP 项目",
+                    )
+                )
+
+        # 4. Billing check
+        if project_ok:
+            billing_enabled = self._gcloud.is_billing_enabled(project_id)
+            if billing_enabled is True:
+                checks.append(GcpDoctorCheck("billing", "GCP 结算账号", "ok", "已启用结算（可使用 Cloud Run GPU）"))
+            elif billing_enabled is False:
+                checks.append(
+                    GcpDoctorCheck(
+                        "billing",
+                        "GCP 结算账号",
+                        "fail",
+                        "该项目尚未绑定有效结算账号",
+                        f"前往 https://console.cloud.google.com/billing/linkedaccount?project={project_id} 关联结算账号",
+                    )
+                )
+            else:
+                checks.append(
+                    GcpDoctorCheck(
+                        "billing",
+                        "GCP 结算账号",
+                        "warn",
+                        "无法查询结算状态（可能缺少 billing.projects.get 权限）",
+                        "若部署时报 Billing 错误，请到 GCP 控制台确认项目已关联结算账号",
+                    )
+                )
+
+        # 5. Required APIs check
+        required_apis = ["run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com"]
+        if project_ok:
+            try:
+                enabled = self._gcloud.list_enabled_services(project_id)
+                missing_apis = [api for api in required_apis if api not in enabled]
+                if not missing_apis:
+                    sm_note = "（含 Secret Manager）" if "secretmanager.googleapis.com" in enabled else "（Secret Manager 将在绑定 HF Token 时按需开启）"
+                    checks.append(GcpDoctorCheck("apis", "必需云端 API", "ok", f"Cloud Run / Cloud Build / AR 均已开启{sm_note}"))
+                else:
+                    checks.append(
+                        GcpDoctorCheck(
+                            "apis",
+                            "必需云端 API",
+                            "fail",
+                            f"缺少: {', '.join(missing_apis)}",
+                            "运行 crgpu gcp-login --bootstrap（或在 TUI 按 c 一键初始化）",
+                        )
+                    )
+            except GcloudError:
+                checks.append(GcpDoctorCheck("apis", "必需云端 API", "warn", "无法列出已启用 API", "确认当前账号具备 Service Usage 查看权限"))
+
+        # 6. Artifact Registry repositories check
+        if project_ok and "artifactregistry.googleapis.com" not in missing_apis:
+            try:
+                existing_repos = self._gcloud.list_ar_repo_names(project_id=project_id, region=cfg.region)
+                expected = [r for r in (cfg.ar_repo, cfg.ghcr_proxy_repo) if r]
+                missing_ar_repos = [r for r in expected if r not in existing_repos]
+                if not missing_ar_repos:
+                    checks.append(GcpDoctorCheck("ar_repos", "AR 镜像与代理仓库", "ok", f"{cfg.ar_repo} & {cfg.ghcr_proxy_repo} ({cfg.region})"))
+                else:
+                    checks.append(
+                        GcpDoctorCheck(
+                            "ar_repos",
+                            "AR 镜像与代理仓库",
+                            "warn",
+                            f"待创建: {', '.join(missing_ar_repos)}",
+                            "运行 crgpu gcp-login --bootstrap（或在 TUI 按 c 一键初始化）",
+                        )
+                    )
+            except GcloudError:
+                checks.append(GcpDoctorCheck("ar_repos", "AR 镜像与代理仓库", "warn", "无法检查 AR 仓库列表", "运行 crgpu gcp-login --bootstrap 初始化"))
+
+        # 7. Optional HuggingFace auth
+        if cfg.hf_token_secret_name:
+            who = f"@{cfg.hf_username} · " if cfg.hf_username else ""
+            checks.append(GcpDoctorCheck("hf_auth", "HuggingFace 授权 (可选)", "ok", f"{who}Secret Manager ({cfg.hf_token_secret_name})"))
+        else:
+            checks.append(
+                GcpDoctorCheck(
+                    "hf_auth",
+                    "HuggingFace 授权 (可选)",
+                    "warn",
+                    "未配置（公开模型可直接部署，带 🔒 的 Gated 模型需授权）",
+                    "运行 crgpu hf-login 或在 TUI 按 h 配置 Read Token",
+                )
+            )
+
+        required_keys = {"gcloud", "auth", "project", "billing", "apis"}
+        all_ok = all(c.status != "fail" for c in checks if c.key in required_keys) and not missing_ar_repos
+        return GcpDoctorReport(
+            ok=all_ok,
+            gcloud_path=gcloud_path,
+            active_account=active_account,
+            project_id=project_id,
+            project_number=project_number,
+            region=cfg.region,
+            billing_enabled=billing_enabled,
+            missing_apis=missing_apis,
+            missing_ar_repos=missing_ar_repos,
+            checks=checks,
+        )
+
+    def bootstrap_gcp(
+        self,
+        *,
+        project_id: str | None = None,
+        region: str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        """Configure project metadata, enable required GCP APIs, and create missing AR repos."""
+        cfg = self.load_config()
+        target_project = (project_id or cfg.project_id or "").strip()
+        target_region = (region or cfg.region or "us-central1").strip()
+        if not target_project or target_project == "my-gcp-project":
+            raise CrGpuError("请先指定有效的 GCP Project ID（例如 crgpu gcp-login --project <ID>）。")
+
+        _progress(on_progress, f"正在核对 GCP 项目 {target_project}...")
+        proj = self._gcloud.describe_project(target_project)
+        if not proj:
+            raise CrGpuError(f"无法访问 GCP 项目 {target_project}，请确认已登录且有项目权限。")
+
+        proj_num = str(proj.get("projectNumber") or cfg.project_number or "")
+        cfg.project_id = target_project
+        cfg.region = target_region
+        if proj_num:
+            cfg.project_number = proj_num
+            if not cfg.service_account or "123456789012" in cfg.service_account:
+                cfg.service_account = f"{proj_num}-compute@developer.gserviceaccount.com"
+            if not cfg.staging_bucket or "123456789012" in cfg.staging_bucket:
+                cfg.staging_bucket = f"crgpu-staging-{proj_num}"
+        self.save_config(cfg)
+
+        apis = [
+            "run.googleapis.com",
+            "cloudbuild.googleapis.com",
+            "artifactregistry.googleapis.com",
+            "secretmanager.googleapis.com",
+        ]
+        _progress(on_progress, "正在开启所需 GCP API（Cloud Run / Cloud Build / Artifact Registry / Secret Manager）...")
+        self._gcloud.enable_services(target_project, apis)
+
+        created_repos: list[str] = []
+        if cfg.ar_repo:
+            _progress(on_progress, f"正在检查/创建 Artifact Registry 镜像仓库 ({cfg.ar_repo})...")
+            if self._gcloud.ensure_ar_repo(cfg.ar_repo, project_id=target_project, region=target_region):
+                created_repos.append(cfg.ar_repo)
+        if cfg.ghcr_proxy_repo:
+            _progress(on_progress, f"正在检查/创建 GHCR 远端代理仓库 ({cfg.ghcr_proxy_repo})...")
+            try:
+                if self._gcloud.ensure_ar_repo(
+                    cfg.ghcr_proxy_repo,
+                    project_id=target_project,
+                    region=target_region,
+                    remote_upstream="https://ghcr.io",
+                ):
+                    created_repos.append(cfg.ghcr_proxy_repo)
+            except GcloudError:
+                _progress(on_progress, f"跳过 GHCR 远端代理仓库自动创建（如已存在或受限可忽略）。")
+
+        return {
+            "ok": True,
+            "project_id": cfg.project_id,
+            "project_number": cfg.project_number,
+            "region": cfg.region,
+            "apis_enabled": apis,
+            "created_ar_repos": created_repos,
+        }
 
     def _timestamp(self) -> str:
         return datetime.fromtimestamp(self._clock(), timezone.utc).isoformat()

@@ -391,22 +391,35 @@ class Gcloud:
         self.config = config
         self._run = runner or subprocess.run
 
+    def resolve_binary(self) -> str:
+        """Return configured or PATH-discovered gcloud binary path, or empty string if missing."""
+        raw = self.config.gcloud_bin or os.environ.get("CRGPU_GCLOUD_BIN") or shutil.which("gcloud") or ""
+        return os.path.expanduser(raw) if raw else ""
+
+    def build_env(self, *, sensitive: bool = False) -> dict[str, str]:
+        env = os.environ.copy()
+        if self.config.gcloud_python:
+            env["CLOUDSDK_PYTHON"] = os.path.expanduser(self.config.gcloud_python)
+        if self.config.proxy_url:
+            env.update({key: self.config.proxy_url for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")})
+        if sensitive:
+            env.update(CLOUDSDK_CORE_DISABLE_FILE_LOGGING="true", CLOUDSDK_CORE_LOG_HTTP="false")
+        return env
+
     def _call(
         self, args: list[str], *, project: str | None = None, data: str | None = None,
         timeout: int = 120, missing_ok: bool = False, sensitive: bool = False,
+        include_project: bool = True,
     ) -> str | None:
         config = self.config
-        binary = config.gcloud_bin or os.environ.get("CRGPU_GCLOUD_BIN") or shutil.which("gcloud")
+        binary = self.resolve_binary()
         if not binary:
             raise GcloudError("gcloud was not found. Set gcloud_bin or CRGPU_GCLOUD_BIN.")
-        env = os.environ.copy()
-        if config.gcloud_python:
-            env["CLOUDSDK_PYTHON"] = os.path.expanduser(config.gcloud_python)
-        if config.proxy_url:
-            env.update({key: config.proxy_url for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")})
-        if sensitive:
-            env.update(CLOUDSDK_CORE_DISABLE_FILE_LOGGING="true", CLOUDSDK_CORE_LOG_HTTP="false")
-        cmd = [os.path.expanduser(binary), *args, "--project", project or config.project_id, "--quiet", "--verbosity=error"]
+        env = self.build_env(sensitive=sensitive)
+        cmd = [binary, *args]
+        if include_project:
+            cmd.extend(["--project", project or config.project_id])
+        cmd.extend(["--quiet", "--verbosity=error"])
         operation = "gcloud " + " ".join(args[:2])
         try:
             result = self._run(cmd, input=data, env=env, timeout=timeout, capture_output=True, text=True, check=False)
@@ -630,6 +643,153 @@ class Gcloud:
             except GcloudError:
                 continue
         return secret_name
+
+    def active_account(self) -> str:
+        """Return currently authenticated active gcloud account email, or empty string."""
+        out = self._call(
+            ["auth", "list", "--filter=status:ACTIVE", "--format=value(account)"],
+            include_project=False,
+            timeout=30,
+        )
+        lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+        return lines[0] if lines else ""
+
+    def list_projects(self, *, limit: int = 20) -> list[dict[str, str]]:
+        """List accessible GCP projects (`projectId`, `name`, `projectNumber`)."""
+        out = self._call(
+            ["projects", "list", f"--limit={max(1, limit)}", "--format=json"],
+            include_project=False,
+            timeout=30,
+        )
+        try:
+            raw = json.loads(out or "[]")
+        except (TypeError, ValueError):
+            return []
+        projects: list[dict[str, str]] = []
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, dict) and item.get("projectId"):
+                    projects.append(
+                        {
+                            "project_id": str(item["projectId"]),
+                            "name": str(item.get("name") or item["projectId"]),
+                            "project_number": str(item.get("projectNumber") or ""),
+                        }
+                    )
+        return projects
+
+    def describe_project(self, project_id: str) -> dict[str, Any] | None:
+        out = self._call(
+            ["projects", "describe", project_id, "--format=json"],
+            include_project=False,
+            missing_ok=True,
+            timeout=30,
+        )
+        if not out:
+            return None
+        try:
+            data = json.loads(out)
+            return data if isinstance(data, dict) else None
+        except (TypeError, ValueError):
+            return None
+
+    def is_billing_enabled(self, project_id: str) -> bool | None:
+        """Return True/False if determinable, or None if billing API permission is unavailable."""
+        try:
+            out = self._call(
+                ["billing", "projects", "describe", project_id, "--format=value(billingEnabled)"],
+                include_project=False,
+                timeout=30,
+            )
+        except GcloudError:
+            return None
+        val = (out or "").strip().lower()
+        if val == "true":
+            return True
+        if val == "false":
+            return False
+        return None
+
+    def list_enabled_services(self, project_id: str) -> set[str]:
+        out = self._call(
+            ["services", "list", "--enabled", "--format=value(config.name)"],
+            project=project_id,
+            timeout=45,
+        )
+        return {line.strip() for line in (out or "").splitlines() if line.strip()}
+
+    def list_ar_repo_names(self, *, project_id: str, region: str) -> set[str]:
+        out = self._call(
+            ["artifacts", "repositories", "list", "--location", region, "--format=value(name)"],
+            project=project_id,
+            timeout=30,
+        )
+        names: set[str] = set()
+        for line in (out or "").splitlines():
+            clean = line.strip()
+            if clean:
+                names.add(clean.rsplit("/", 1)[-1])
+        return names
+
+    def enable_services(self, project_id: str, services: list[str]) -> None:
+        if not services:
+            return
+        self._call(["services", "enable", *services], project=project_id, timeout=180)
+
+    def ensure_ar_repo(
+        self,
+        repo_name: str,
+        *,
+        project_id: str,
+        region: str,
+        remote_upstream: str = "",
+    ) -> bool:
+        """Create Docker or remote-proxy Artifact Registry repository if absent. Returns True if created."""
+        existing = self._call(
+            ["artifacts", "repositories", "describe", repo_name, "--location", region, "--format=json"],
+            project=project_id,
+            missing_ok=True,
+            timeout=30,
+        )
+        if existing is not None:
+            return False
+        if remote_upstream:
+            self._call(
+                [
+                    "artifacts", "repositories", "create", repo_name,
+                    "--repository-format=docker",
+                    "--mode=remote-repository",
+                    f"--remote-repo-config-desc=Remote proxy for {remote_upstream}",
+                    f"--remote-docker-repo={remote_upstream}",
+                    "--location", region,
+                ],
+                project=project_id,
+                timeout=90,
+            )
+        else:
+            self._call(
+                [
+                    "artifacts", "repositories", "create", repo_name,
+                    "--repository-format=docker",
+                    "--location", region,
+                    "--description=crgpu Zstd GPU model images",
+                ],
+                project=project_id,
+                timeout=90,
+            )
+        return True
+
+    def run_interactive_login(self, *, no_browser: bool = False) -> int:
+        """Launch official `gcloud auth login` interactively attached to the user's terminal."""
+        binary = self.resolve_binary()
+        if not binary:
+            raise GcloudError("gcloud 未安装。请先执行 `brew install --cask google-cloud-sdk` 或安装 Google Cloud CLI。")
+        cmd = [binary, "auth", "login"]
+        if no_browser:
+            cmd.append("--no-launch-browser")
+        env = self.build_env()
+        result = self._run(cmd, env=env, check=False)
+        return int(result.returncode)
 
 
 def service_location(description: dict) -> tuple[str, str, bool]:

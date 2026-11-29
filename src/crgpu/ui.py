@@ -1166,3 +1166,33 @@ def render_performance_table(
         )
         table.add_row(*row)
     return table
+
+
+def render_doctor_report(report: Any) -> Table:
+    """Render GCP + HuggingFace environment readiness checklist."""
+    status_badge = "✅ 就绪" if report.ok else "⚠ 需完成配置"
+    table = Table(
+        title=safe_markup(f"crgpu 云端环境与鉴权体检 · [{status_badge}]"),
+        caption="运行 `crgpu gcp-login` 一键完成 Google 登录、选项目与初始化 API/AR；运行 `crgpu hf-login` 解锁 🔒 Gated 模型",
+        box=box.HEAVY_HEAD,
+        header_style="bold cyan",
+    )
+    table.add_column("检查项", style="bold", no_wrap=True)
+    table.add_column("状态", justify="center", no_wrap=True)
+    table.add_column("当前状态", overflow="fold")
+    table.add_column("下一步引导", overflow="fold")
+
+    for chk in report.checks:
+        if chk.status == "ok":
+            badge = Text("✅ OK", style="bold green")
+        elif chk.status == "warn":
+            badge = Text("⚠ 提示", style="bold yellow")
+        else:
+            badge = Text("❌ 缺失", style="bold red")
+        table.add_row(
+            safe_markup(chk.label),
+            badge,
+            safe_markup(chk.detail),
+            safe_markup(chk.hint or "-"),
+        )
+    return table

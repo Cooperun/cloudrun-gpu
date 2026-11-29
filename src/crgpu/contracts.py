@@ -320,6 +320,29 @@ class TestResult:
     error: str = ""
 
 
+@dataclass
+class GcpDoctorCheck:
+    key: str            # "gcloud" | "auth" | "project" | "billing" | "apis" | "ar_repos" | "hf_auth"
+    label: str
+    status: str         # "ok" | "warn" | "fail"
+    detail: str
+    hint: str = ""
+
+
+@dataclass
+class GcpDoctorReport:
+    ok: bool
+    gcloud_path: str
+    active_account: str
+    project_id: str
+    project_number: str
+    region: str
+    billing_enabled: bool | None
+    missing_apis: list[str] = field(default_factory=list)
+    missing_ar_repos: list[str] = field(default_factory=list)
+    checks: list[GcpDoctorCheck] = field(default_factory=list)
+
+
 ProgressCallback = Callable[[str], None]
 
 
