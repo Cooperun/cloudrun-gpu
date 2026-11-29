@@ -1018,6 +1018,8 @@ class CrGpuApp(App[None]):
                     + "[/green]",
                 )
                 if b_res.status not in {"SUCCESS", "DRY_RUN"}:
+                    if b_res.log_url:
+                        self.call_from_thread(self._log, f"[red]✗ Build 失败 ({b_res.status}) · 日志: {escape_markup(b_res.log_url)}[/red]")
                     self.call_from_thread(self.notify, f"Cloud Build 失败 ({b_res.status})", severity="error")
                     return
                 deploy_req.image = b_res.image_uri

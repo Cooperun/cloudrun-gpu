@@ -47,6 +47,7 @@ class CatalogModel:
     default_mmproj: str = ""
     recommended_gpu: str = "rtx6000-48g"
     is_live: bool = False
+    is_gated: bool = False
 
 
 @dataclass(frozen=True)
@@ -292,12 +293,15 @@ class HuggingFaceCatalog:
         sort: str = "trendingScore",
         limit: int = 12,
         category_hint: ModelCategory | None = None,
+        include_gated: bool = False,
     ) -> list[CatalogModel]:
+        fetch_limit = max(1, min(limit + (0 if include_gated else 6), 30))
         params: dict[str, Any] = {
             "filter": "gguf",
             "sort": sort,
             "direction": "-1",
-            "limit": max(1, min(limit, 30)),
+            "limit": fetch_limit,
+            "expand[]": ["gated", "downloads", "likes", "tags", "private", "disabled"],
         }
         if query.strip():
             params["search"] = query.strip()
@@ -314,6 +318,11 @@ class HuggingFaceCatalog:
         for raw in data:
             if not isinstance(raw, dict):
                 continue
+            if raw.get("private") or raw.get("disabled"):
+                continue
+            is_gated = bool(raw.get("gated"))
+            if is_gated and not include_gated:
+                continue
             repo_id = str(raw.get("id") or raw.get("modelId") or "").strip()
             if not repo_id or "/" not in repo_id:
                 continue
@@ -324,6 +333,8 @@ class HuggingFaceCatalog:
             likes = int(raw.get("likes") or 0)
             is_vlm = "image-text-to-text" in tags or "vision" in tags
             desc_parts = ["多模态 VLM" if is_vlm else "文本/推理 GGUF"]
+            if is_gated:
+                desc_parts.append("需 HF 授权")
             if dl:
                 desc_parts.append(f"月下载 {format_count(dl)}")
             if likes:
@@ -339,8 +350,11 @@ class HuggingFaceCatalog:
                     tags=tags[:8],
                     recommended_gpu=infer_recommended_gpu_from_name(repo_id),
                     is_live=True,
+                    is_gated=is_gated,
                 )
             )
+            if len(models) >= limit:
+                break
         return models
 
     def list_by_category(

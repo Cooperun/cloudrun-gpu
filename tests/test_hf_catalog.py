@@ -106,3 +106,23 @@ def test_inspect_repo_ggufs_separates_weights_mmproj_and_filters_splits():
     assert weights[1].recommended_gpu == "l4-24g"
     assert len(mmprojs) == 1
     assert mmprojs[0].path == "mmproj-model-bf16.gguf"
+
+
+def test_search_models_filters_gated_and_private_repos_by_default():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"id": "org/Gated-Model-GGUF", "gated": "auto", "private": False, "downloads": 99999, "tags": ["gguf"]},
+                {"id": "org/Private-Model-GGUF", "gated": False, "private": True, "downloads": 88888, "tags": ["gguf"]},
+                {"id": "org/Open-Model-GGUF", "gated": False, "private": False, "downloads": 12345, "tags": ["gguf"]},
+            ],
+        )
+
+    cat = HuggingFaceCatalog(client_factory=_mock_client_factory(handler))
+    open_only = cat.search_models("model", limit=5)
+    assert [m.repo_id for m in open_only] == ["org/Open-Model-GGUF"]
+    with_gated = cat.search_models("model", limit=5, include_gated=True)
+    assert [m.repo_id for m in with_gated] == ["org/Gated-Model-GGUF", "org/Open-Model-GGUF"]
+    assert with_gated[0].is_gated is True
+    assert with_gated[1].is_gated is False
