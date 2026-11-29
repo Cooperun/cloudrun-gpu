@@ -60,7 +60,12 @@ TabPane {
     border: round #334155;
     border-title-color: #34d399;
     border-title-style: bold;
-    padding: 1 2;
+    padding: 0 1;
+}
+
+#service-detail-scroll {
+    height: 1fr;
+    padding: 1 1 0 1;
     overflow-y: auto;
 }
 
@@ -70,13 +75,30 @@ TabPane {
 
 #service-actions {
     height: auto;
-    margin-top: 1;
+    padding: 1 1 0 1;
+    border-top: solid #334155;
     layout: horizontal;
 }
 
 #service-actions Button {
     margin-right: 1;
     min-width: 7;
+}
+
+#service-usage-collapsible {
+    margin-top: 1;
+    padding: 0;
+    background: #111c33;
+    border: round #334155;
+}
+
+#service-usage-collapsible > CollapsibleTitle {
+    color: #38bdf8;
+    padding: 0 1;
+}
+
+#service-usage-body {
+    padding: 0 1 1 1;
 }
 
 #activity-log {

@@ -313,6 +313,11 @@ def test_tui_services_multiselect_sleep_and_deploy_studio_telemetry():
             inspector = str(app.query_one("#service-inspector", Static).render())
             assert "tok/s" in inspector
             assert "keychain://crgpu/api/crgpu-qwen-27b" in inspector
+            # Usage examples live in a collapsed-by-default Collapsible below action buttons so buttons are never covered
+            from textual.widgets import Collapsible
+            usage_box = app.query_one("#service-usage-collapsible", Collapsible)
+            assert usage_box.collapsed is True
+            assert "curl -sS" in str(app.query_one("#service-usage-body", Static).render())
 
             # Space multi-selects current service, s sleeps checked service
             await pilot.press("space")

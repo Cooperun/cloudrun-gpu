@@ -29,6 +29,7 @@ from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
     Checkbox,
+    Collapsible,
     DataTable,
     Footer,
     Header,
@@ -543,9 +544,16 @@ class CrGpuApp(App[None]):
                     with Vertical(id="services-left") as left:
                         left.border_title = "托管服务列表 (↑/↓ 浏览 · Space 勾选 · w 唤醒 · s 休眠 · t 测速)"
                         yield DataTable(id="services-table", cursor_type="row")
-                    with VerticalScroll(id="services-right") as right:
+                    with Vertical(id="services-right") as right:
                         right.border_title = "实时详情与性能预测"
-                        yield Static("选择左侧任意服务查看详情。", id="service-inspector")
+                        with VerticalScroll(id="service-detail-scroll"):
+                            yield Static("选择左侧任意服务查看详情。", id="service-inspector")
+                            with Collapsible(
+                                title="🚀 调用与测试样例（点击展开）",
+                                collapsed=True,
+                                id="service-usage-collapsible",
+                            ):
+                                yield Static("选中服务后点击展开调用与测试样例。", id="service-usage-body")
                         with Horizontal(id="service-actions"):
                             yield Button("Wake", id="btn-wake", variant="success", compact=True)
                             yield Button("Sleep", id="btn-sleep", variant="warning", compact=True)
@@ -848,6 +856,7 @@ class CrGpuApp(App[None]):
             self.query_one("#service-inspector", Static).update(
                 "[dim]暂无已纳管服务。按 [bold cyan]2[/bold cyan] 进入 Deploy Studio 快速部署一个开源模型。[/dim]"
             )
+            self.query_one("#service-usage-collapsible", Collapsible).display = False
 
     def _update_service_inspector(self, st: ServiceStatus) -> None:
         rec = st.record
@@ -875,25 +884,31 @@ class CrGpuApp(App[None]):
             f"  显存估算: [{vram_color}]{pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f} GiB [{_vram_bar(pred.vram_ratio)}] {pred.vram_ratio:.0%}[/{vram_color}]",
             f"  Zstd 冷启: ~{pred.cold_load_sec:.0f}s (自动唤醒 ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s)",
         ]
+        self.query_one("#service-inspector", Static).update("\n".join(lines))
+
+        usage_body = self.query_one("#service-usage-body", Static)
+        usage_box = self.query_one("#service-usage-collapsible", Collapsible)
         if st.live_url or rec.url:
             cfg = self.engine.load_config()
             sn = build_usage_snippets(rec, url=st.live_url or rec.url, gateway_url=cfg.new_api_url)
-            lines.extend([
-                "",
-                "[bold]▸ 快速调用与测试样例[/bold]",
-                f"  CLI 测速: [cyan]{escape_markup(sn['test_cmd'])}[/cyan]",
-                f"  OpenAI : [dim]Base URL[/dim] {escape_markup(sn['base_url'])}  ·  [dim]Model[/dim] [bold]{escape_markup(sn['model'])}[/bold]",
-            ])
+            u_lines = [
+                f"CLI 测速: [cyan]{escape_markup(sn['test_cmd'])}[/cyan]",
+                f"OpenAI : [dim]Base URL[/dim] {escape_markup(sn['base_url'])}  ·  [dim]Model[/dim] [bold]{escape_markup(sn['model'])}[/bold]",
+            ]
             if sn["gateway_base_url"]:
-                lines.append(
-                    f"  本地网关: {escape_markup(sn['gateway_base_url'])} (渠道 #{rec.new_api_channel_id})"
+                u_lines.append(
+                    f"本地网关: {escape_markup(sn['gateway_base_url'])} (渠道 #{rec.new_api_channel_id})"
                 )
-            lines.extend([
-                "  curl 样例 [dim](动态取 Keychain，无明文密钥)[/dim]:",
+            u_lines.extend([
+                "curl 样例 [dim](动态取 Keychain，无明文密钥)[/dim]:",
                 f"[dim]{escape_markup(sn['curl_multiline'])}[/dim]",
-                f"  停机停表: [yellow]{escape_markup(sn['sleep_cmd'])}[/yellow]",
+                f"停机停表: [yellow]{escape_markup(sn['sleep_cmd'])}[/yellow]",
             ])
-        self.query_one("#service-inspector", Static).update("\n".join(lines))
+            usage_body.update("\n".join(u_lines))
+            usage_box.display = True
+        else:
+            usage_body.update("[dim]该服务当前无可用端点，唤醒后自动生成调用样例。[/dim]")
+            usage_box.display = False
 
     def _log_usage_examples(self, record: Any, *, url: str = "") -> None:
         if record is None or not (url or getattr(record, "url", "")):
