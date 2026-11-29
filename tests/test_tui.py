@@ -151,6 +151,11 @@ class FakeTuiEngine:
         self.deploy_calls: list[DeployRequest] = []
         self.hf_tokens: list[str] = []
         self.bootstrap_calls: list[tuple[str | None, str | None]] = []
+        self.hf_access_responses: list[str] = ["need_agree", "ok"]
+
+    def check_hf_file_access(self, repo_id: str, file_path: str):
+        state = self.hf_access_responses.pop(0) if self.hf_access_responses else "ok"
+        return {"state": state, "status_code": 403 if state == "need_agree" else 200, "repo_url": f"https://huggingface.co/{repo_id}", "message": ""}
 
     def gcp_doctor(self):
         return GcpDoctorReport(
@@ -336,12 +341,19 @@ def test_tui_services_multiselect_sleep_and_deploy_studio_telemetry():
             assert "HF" in str(app.query_one("#btn-deploy", Button).label)
             await pilot.click("#btn-deploy")
             await pilot.pause(0.15)
-            # Save HF token inside modal -> unlocks gated model!
+            # Save HF token inside modal -> triggers proactive check (first returns need_agree -> shows 去网页同意协议!)
             app.screen.query_one("#hf-token-input", Input).value = "hf_TestToken1234567890"
             await pilot.click("#btn-hf-save")
-            await pilot.pause(0.2)
+            await pilot.pause(0.25)
             assert engine.hf_tokens == ["hf_TestToken1234567890"]
             assert engine.config.hf_token_secret_name == "crgpu-hf-token"
+            assert "同意协议" in str(app.query_one("#btn-deploy", Button).label)
+
+            # Clicking deploy on need_agree opens GatedAgreeScreen -> clicking verify re-probes -> unlocks 构建并部署!
+            await pilot.click("#btn-deploy")
+            await pilot.pause(0.15)
+            await pilot.click("#btn-agree-verify")
+            await pilot.pause(0.25)
             assert "构建并部署" in str(app.query_one("#btn-deploy", Button).label)
 
             # Move back to row 0 for budget & search assertions

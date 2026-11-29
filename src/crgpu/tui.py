@@ -16,6 +16,7 @@ import math
 import re
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Any, Callable
 
@@ -203,6 +204,65 @@ class HfLoginScreen(ModalScreen[str | None]):
         self.dismiss(val if val else None)
 
 
+class GatedAgreeScreen(ModalScreen[str | None]):
+    """Guided dialog for gated HuggingFace repos returning 403 until license agreement is accepted."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "取消"),
+    ]
+
+    def __init__(self, *, repo_id: str, username: str = "") -> None:
+        super().__init__()
+        self._repo_id = repo_id
+        self._repo_url = f"https://huggingface.co/{repo_id}"
+        self._username = username
+
+    def compose(self) -> ComposeResult:
+        who = f"@{escape_markup(self._username)}" if self._username else "当前 HuggingFace 账号"
+        with Vertical(id="gated-agree-dialog") as dlg:
+            dlg.border_title = "受限模型协议确认 (HTTP 403 GatedRepo)"
+            yield Static(
+                f"账号 [bold cyan]{who}[/bold cyan] 已配置 Token，但尚未获得该仓库的下载授权：\n"
+                f"  [bold cyan]{escape_markup(self._repo_url)}[/bold cyan]\n\n"
+                "请完成以下两步即可立即解锁构建：\n"
+                "  1. 点下方 [bold]「打开协议网页」[/bold]，登录同一账号并点击页面上的 [bold green]Agree / Submit[/bold green]\n"
+                "     [dim]（若你用的是 Fine-grained Token，也请确保勾选了 public gated repos 读取权限，或改用 Classic Read Token）[/dim]\n"
+                "  2. 同意后回到这里点 [bold green]「我已同意，立即验证」[/bold green]，验证通过后自动解锁部署！",
+                id="gated-agree-body",
+            )
+            with Horizontal(id="gated-agree-actions"):
+                yield Button("打开协议网页", id="btn-agree-open", variant="primary", compact=True)
+                yield Button("更换 HF Token", id="btn-agree-relogin", compact=True)
+                yield Button("我已同意，立即验证", id="btn-agree-verify", variant="success", compact=True)
+                yield Button("取消", id="btn-agree-cancel", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#btn-agree-open", Button).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-agree-cancel")
+    def _on_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-agree-open")
+    def _on_open_browser(self) -> None:
+        try:
+            webbrowser.open(self._repo_url)
+            self.app.notify(f"已在浏览器打开 {self._repo_id} 协议页，点完 Agree 后回来点验证。", timeout=5)
+        except Exception:
+            self.app.notify(f"请手动打开: {self._repo_url}", severity="warning", timeout=6)
+
+    @on(Button.Pressed, "#btn-agree-relogin")
+    def _on_relogin(self) -> None:
+        self.dismiss("relogin")
+
+    @on(Button.Pressed, "#btn-agree-verify")
+    def _on_verify(self) -> None:
+        self.dismiss("verify")
+
+
 class GcpSetupScreen(ModalScreen[tuple[str, str, str] | None]):
     """Interactive GCP authentication, project binding, and API/AR bootstrap guide modal."""
 
@@ -353,6 +413,7 @@ class CrGpuApp(App[None]):
         self._selected_gpu: str = "rtx6000-48g"
         self._deploy_blocked_reason: str = ""
         self._deploy_in_progress: bool = False
+        self._repo_access: dict[str, str] = {}  # repo_id -> "ok" | "need_login" | "need_agree" | "checking" | "unknown"
 
     def compose(self) -> ComposeResult:
         cfg = self.engine.load_config()
@@ -887,6 +948,7 @@ class CrGpuApp(App[None]):
             btn.label = "HF登录"
             btn.variant = "default"
         # Refresh gated badges in current table without losing selection
+        self._repo_access.clear()
         if self._studio_items:
             tbl = self.query_one("#models-table", DataTable)
             cur = tbl.cursor_row
@@ -894,6 +956,38 @@ class CrGpuApp(App[None]):
             if 0 <= cur < len(self._studio_items):
                 tbl.move_cursor(row=cur)
         self._refresh_deploy_telemetry()
+
+    def _open_gated_agree_modal(self, repo_id: str, file_path: str) -> None:
+        cfg = self.engine.load_config()
+
+        def _on_choice(choice: str | None) -> None:
+            if choice == "relogin":
+                self.action_open_hf_login()
+            elif choice == "verify":
+                self._bg_verify_gated_access(repo_id, file_path, announce=True)
+
+        self.push_screen(GatedAgreeScreen(repo_id=repo_id, username=cfg.hf_username), _on_choice)
+
+    @work(thread=True)
+    def _bg_verify_gated_access(self, repo_id: str, file_path: str, *, announce: bool) -> None:
+        probe_fn = getattr(self.engine, "check_hf_file_access", None)
+        if not callable(probe_fn):
+            return
+        self._repo_access[repo_id] = "checking"
+        self.call_from_thread(self._refresh_deploy_telemetry)
+        res = probe_fn(repo_id, file_path)
+        state = str(res.get("state") or "unknown")
+        self._repo_access[repo_id] = state
+        if announce:
+            if state == "ok":
+                self.call_from_thread(self._log, f"[bold green]✓ 已验证具备 {escape_markup(repo_id)} 下载权限，可直接点击「构建并部署」！[/bold green]")
+                self.call_from_thread(self.notify, f"已获授权: {repo_id}", timeout=5)
+            elif state == "need_agree":
+                self.call_from_thread(self._log, f"[yellow]! 仍返回 HTTP 403 GatedRepo：请确认已在 https://huggingface.co/{escape_markup(repo_id)} 点击 Agree，且 Token 有权访问 public gated repos。[/yellow]")
+                self.call_from_thread(self.notify, "仍为 403：请先在网页点 Agree 或换 Classic Read Token", severity="warning", timeout=6)
+            elif state == "need_login":
+                self.call_from_thread(self._log, f"[yellow]! 返回 HTTP 401：请重新配置有效 HF Read Token。[/yellow]")
+        self.call_from_thread(self._refresh_deploy_telemetry)
 
     @on(Button.Pressed, "#btn-search")
     def _on_search_btn(self) -> None:
@@ -1017,14 +1111,22 @@ class CrGpuApp(App[None]):
         name_seed = m.repo_id.split("/", 1)[1].removesuffix("-GGUF").removesuffix("-gguf")
         self.query_one("#name-input", Input).value = _sanitize_name(name_seed)
         self.query_one("#quants-box", Vertical).border_title = f"② 正在解析 {m.repo_id} 的 GGUF 文件..."
-        self._bg_inspect_ggufs(m.repo_id, m.default_gguf)
+        if m.is_gated and self.engine.load_config().hf_token_secret_name and m.repo_id not in self._repo_access:
+            self._repo_access[m.repo_id] = "checking"
+        self._bg_inspect_ggufs(m.repo_id, m.default_gguf, m.is_gated)
 
     @work(thread=True, exclusive=True)
-    def _bg_inspect_ggufs(self, repo_id: str, default_gguf: str) -> None:
-        catalog = get_hf_catalog(self.engine.load_config(), hf_token=self._hf_token())
+    def _bg_inspect_ggufs(self, repo_id: str, default_gguf: str, is_gated: bool = False) -> None:
+        cfg = self.engine.load_config()
+        catalog = get_hf_catalog(cfg, hf_token=self._hf_token())
         try:
             weights, mmprojs = catalog.inspect_repo_ggufs(repo_id)
-            self.call_from_thread(self._apply_quants, repo_id, weights[:12], mmprojs, default_gguf)
+            access_state = ""
+            if is_gated and cfg.hf_token_secret_name and weights:
+                probe_fn = getattr(self.engine, "check_hf_file_access", None)
+                if callable(probe_fn):
+                    access_state = str(probe_fn(repo_id, weights[0].path).get("state") or "unknown")
+            self.call_from_thread(self._apply_quants, repo_id, weights[:12], mmprojs, default_gguf, access_state)
         except Exception as exc:
             self.call_from_thread(
                 self._apply_quants_fallback,
@@ -1033,9 +1135,18 @@ class CrGpuApp(App[None]):
                 str(exc),
             )
 
-    def _apply_quants(self, repo_id: str, weights: list[GgufFileInfo], mmprojs: list[GgufFileInfo], default_gguf: str) -> None:
+    def _apply_quants(
+        self,
+        repo_id: str,
+        weights: list[GgufFileInfo],
+        mmprojs: list[GgufFileInfo],
+        default_gguf: str,
+        access_state: str = "",
+    ) -> None:
         if not self._selected_item or self._selected_item.get("kind") != "hf" or self._selected_item["model"].repo_id != repo_id:
             return
+        if access_state:
+            self._repo_access[repo_id] = access_state
         self._quants = weights
         self._mmprojs = mmprojs
         mm_note = f" · 检测到 {mmprojs[0].path}" if mmprojs else ""
@@ -1143,6 +1254,8 @@ class CrGpuApp(App[None]):
         )
         gcp_unconfigured = (not cfg.project_id) or cfg.project_id == "my-gcp-project"
         gated_unauth = bool(selected_model and selected_model.is_gated and not cfg.hf_token_secret_name)
+        repo_access = self._repo_access.get(selected_model.repo_id, "") if selected_model else ""
+        gated_need_agree = bool(selected_model and selected_model.is_gated and cfg.hf_token_secret_name and repo_access == "need_agree")
 
         blocked = ""
         if over_budget:
@@ -1166,6 +1279,9 @@ class CrGpuApp(App[None]):
         elif gated_unauth:
             deploy_btn.label = "配置 HF 登录"
             deploy_btn.variant = "warning"
+        elif gated_need_agree:
+            deploy_btn.label = "去网页同意协议"
+            deploy_btn.variant = "warning"
         else:
             deploy_btn.label = "构建并部署"
             deploy_btn.variant = "success"
@@ -1186,13 +1302,21 @@ class CrGpuApp(App[None]):
             f"[bold]冷启加载[/bold]  ~{pred.cold_load_sec:.0f}s (唤醒 ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s)  ·  AR ~${ar_monthly:.2f}/月",
         ]
         if gcp_unconfigured:
-            card_lines.append("[bold]云端鉴权[/bold]  [yellow]! 尚未绑定 GCP 项目 · 按 c 打开 Google 鉴权引导或运行 crgpu gcp-login[/yellow]")
+            card_lines.append("[bold]云端鉴权[/bold]  [yellow]! 尚未绑定 GCP 项目 · 按 c 打开 Google 鉴权引导或运行 crgpu setup[/yellow]")
         if selected_model and selected_model.is_gated:
-            if cfg.hf_token_secret_name:
+            if not cfg.hf_token_secret_name:
+                card_lines.append("[bold]模型授权[/bold]  [yellow]🔒 Gated 仓库 · 先点「HF登录」或运行 crgpu hf-login[/yellow]")
+            elif repo_access == "need_agree":
+                who = f"@{cfg.hf_username}" if cfg.hf_username else "当前账号"
+                card_lines.append(f"[bold]模型授权[/bold]  [bold yellow]🔒 {escape_markup(who)} 尚未同意协议 (403) · 点「去网页同意协议」[/bold yellow]")
+            elif repo_access == "ok":
                 who = f"@{cfg.hf_username}" if cfg.hf_username else cfg.hf_token_secret_name
-                card_lines.append(f"[bold]模型授权[/bold]  [green]🔓 已配 HF ({escape_markup(who)}) · 请确认已在 HF 网页点 Agree[/green]")
+                card_lines.append(f"[bold]模型授权[/bold]  [bold green]🔓 已获授权 ({escape_markup(who)} · 已实测可下载)[/bold green]")
+            elif repo_access == "checking":
+                card_lines.append("[bold]模型授权[/bold]  [dim]⏳ 正在预检该 Gated 仓库的协议与下载权限...[/dim]")
             else:
-                card_lines.append(f"[bold]模型授权[/bold]  [yellow]🔒 Gated 仓库 · 先点「HF登录」或运行 crgpu hf-login[/yellow]")
+                who = f"@{cfg.hf_username}" if cfg.hf_username else cfg.hf_token_secret_name
+                card_lines.append(f"[bold]模型授权[/bold]  [green]🔓 已配 HF ({escape_markup(who)}) · 请确认已在网页点 Agree[/green]")
 
         card.update("\n".join(card_lines))
 
@@ -1226,11 +1350,15 @@ class CrGpuApp(App[None]):
             not dry_run
             and self._selected_item.get("kind") == "hf"
             and self._selected_item["model"].is_gated
-            and not cfg.hf_token_secret_name
         ):
-            self.notify("该模型需要 HuggingFace 登录权限，请先配置 Read Token。", severity="warning", timeout=4)
-            self.action_open_hf_login()
-            return
+            m_sel: CatalogModel = self._selected_item["model"]
+            if not cfg.hf_token_secret_name:
+                self.notify("该模型需要 HuggingFace 登录权限，请先配置 Read Token。", severity="warning", timeout=4)
+                self.action_open_hf_login()
+                return
+            if self._repo_access.get(m_sel.repo_id) == "need_agree" and self._selected_quant is not None:
+                self._open_gated_agree_modal(m_sel.repo_id, self._selected_quant.path)
+                return
         name = _sanitize_name(self.query_one("#name-input", Input).value or "gpu-model")
         cap = _parse_pos_float(self.query_one("#cap-input", Input).value, cfg.default_max_hourly_usd)
         zonal = self.query_one("#chk-zonal", Checkbox).value

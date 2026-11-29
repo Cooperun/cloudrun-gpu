@@ -1315,6 +1315,25 @@ def build_cmd(
     """从 HuggingFace GGUF 通过 Cloud Build 构建 Zstd 流式加载镜像。"""
     try:
         engine = get_engine()
+        if not dry_run and not json_output and is_interactive_tty() and hasattr(engine, "check_hf_file_access"):
+            probe = engine.check_hf_file_access(hf, gguf)
+            if probe.get("state") == "need_agree":
+                import webbrowser
+
+                repo_url = str(probe.get("repo_url") or f"https://huggingface.co/{hf}")
+                console = get_console()
+                console.print(
+                    Panel(
+                        f"{safe_markup(str(probe.get('message') or ''))}\n\n"
+                        f"[bold cyan]协议链接: {safe_markup(repo_url)}[/bold cyan]",
+                        title="🔒 需在 HuggingFace 网页同意模型协议",
+                        border_style="yellow",
+                        expand=False,
+                    )
+                )
+                if typer.confirm("要现在用浏览器打开协议页，并在点击 Agree 后直接继续构建吗？", default=True):
+                    webbrowser.open(repo_url)
+                    typer.prompt("在浏览器点击 Agree / Submit 后，按回车重新校验权限", default="", show_default=False)
         req = BuildRequest(
             name=name,
             hf_repo=hf,

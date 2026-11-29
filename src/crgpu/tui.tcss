@@ -203,6 +203,36 @@ GcpSetupScreen {
     margin-left: 1;
 }
 
+/* Gated Repo Agreement Modal */
+GatedAgreeScreen {
+    align: center middle;
+    background: rgba(2, 6, 23, 0.75);
+}
+
+#gated-agree-dialog {
+    width: 80;
+    height: auto;
+    background: #1e293b;
+    border: round #f59e0b;
+    border-title-color: #fbbf24;
+    border-title-style: bold;
+    padding: 1 2;
+}
+
+#gated-agree-body {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#gated-agree-actions {
+    height: auto;
+    align: right middle;
+}
+
+#gated-agree-actions Button {
+    margin-left: 1;
+}
+
 /* Deploy Studio Two-Column Workspace */
 #deploy-split {
     height: 1fr;

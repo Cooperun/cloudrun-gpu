@@ -526,36 +526,67 @@ class CrGpuEngine:
             zonal_redundancy=not record.budget.disable_zonal_redundancy,
         )
 
+    def check_hf_file_access(self, repo_id: str, file_path: str) -> dict[str, Any]:
+        """Probe HuggingFace file download permission via fast HEAD request.
+
+        Returns a dict with `state` in {"ok", "need_login", "need_agree", "not_found", "unknown"}.
+        """
+        repo = (repo_id or "").strip()
+        repo_url = f"https://huggingface.co/{repo}" if repo else ""
+        if not repo or repo.startswith(("gs://", "http://", "https://")) or "/" not in repo or not file_path:
+            return {"state": "ok", "status_code": 200, "repo_url": repo_url, "message": ""}
+        url = f"{repo_url}/resolve/main/{file_path}"
+        tok = self.get_hf_token()
+        headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+        try:
+            with self._direct_client() as client:
+                resp = client.head(url, headers=headers, timeout=12)
+        except (httpx.HTTPError, ValueError):
+            return {"state": "unknown", "status_code": 0, "repo_url": repo_url, "message": "本地预检超时，将由 Cloud Build 直接拉取"}
+
+        code = resp.status_code
+        if code in (200, 301, 302, 307, 308):
+            return {"state": "ok", "status_code": code, "repo_url": repo_url, "message": "已验证具备下载权限"}
+        if code == 401:
+            return {
+                "state": "need_login",
+                "status_code": 401,
+                "repo_url": repo_url,
+                "message": f"模型仓库 {repo} 需要 HuggingFace 登录权限（HTTP 401）。请先在 TUI 按 h 或运行 `crgpu hf-login` 配置 Read Token。",
+            }
+        if code == 403:
+            who = self.config.hf_username or "当前 HF 账号"
+            err_code = resp.headers.get("x-error-code") or "GatedRepo"
+            return {
+                "state": "need_agree",
+                "status_code": 403,
+                "repo_url": repo_url,
+                "message": (
+                    f"账号 {who} 尚无权限下载 {repo}（HTTP 403 {err_code}）：\n"
+                    f"1. 请在浏览器打开 {repo_url} 点击 Agree / Submit 同意模型许可协议；\n"
+                    "2. 若使用的是 Fine-grained Token，请勾选「Read access to contents of all public gated repos you can access」（或改用 Classic Read Token）。"
+                ),
+            }
+        if code == 404:
+            return {
+                "state": "not_found",
+                "status_code": 404,
+                "repo_url": repo_url,
+                "message": f"未在 HuggingFace 找到文件 {repo}/{file_path}（HTTP 404），请检查量化文件名。",
+            }
+        return {"state": "unknown", "status_code": code, "repo_url": repo_url, "message": f"HTTP {code}"}
+
     def _preflight_hf_download(self, req: BuildRequest, on_progress: ProgressCallback | None) -> None:
         """Fast HEAD check before Cloud Build so 401/403 GatedRepo/404 fails in <1s with exact URL."""
         repo = (req.hf_repo or "").strip()
         if not repo or repo.startswith(("gs://", "http://", "https://")) or "/" not in repo:
             return
-        url = f"https://huggingface.co/{repo}/resolve/main/{req.gguf_file}"
-        tok = self.get_hf_token()
-        headers = {"Authorization": f"Bearer {tok}"} if tok else {}
         _progress(on_progress, f"正在预检 HuggingFace 文件下载权限 ({repo})...")
-        try:
-            with self._direct_client() as client:
-                resp = client.head(url, headers=headers, timeout=15)
-        except (httpx.HTTPError, ValueError):
-            # Local network hiccup shouldn't block GCP Cloud Build from pulling directly.
-            return
-        if resp.status_code == 401:
-            raise AuthError(
-                f"模型仓库 {repo} 需要 HuggingFace 登录权限（HTTP 401）。"
-                "请先在 TUI 按 h 或运行 `crgpu hf-login` 配置 Read Token。"
-            )
-        if resp.status_code == 403:
-            who = self.config.hf_username or "当前 HF 账号"
-            err_code = resp.headers.get("x-error-code") or "Forbidden"
-            raise AuthError(
-                f"账号 {who} 尚无权限下载 {repo}（HTTP 403 {err_code}）：\n"
-                f"1. 请先在浏览器打开 https://huggingface.co/{repo} 点击 Agree / Submit 同意模型许可协议；\n"
-                "2. 若使用的是 Fine-grained Token，请确认勾选了「Read access to contents of all public gated repos you can access」（或改用 Classic Read Token）。"
-            )
-        if resp.status_code == 404:
-            raise CrGpuError(f"未在 HuggingFace 找到文件 {repo}/{req.gguf_file}（HTTP 404），请检查量化文件名。")
+        check = self.check_hf_file_access(repo, req.gguf_file)
+        if check["state"] in ("need_login", "need_agree"):
+            raise AuthError(check["message"])
+        if check["state"] == "not_found":
+            raise CrGpuError(check["message"])
 
     def build_image(self, req: BuildRequest, *, on_progress: ProgressCallback | None = None) -> BuildResult:
         manifest = render_cloudbuild_yaml(req, self.config)
