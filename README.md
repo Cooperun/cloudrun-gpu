@@ -68,22 +68,33 @@ CrGpuEngine (Core)
 
 ---
 
-## 安装与运行
+## 3 分钟快速开始（只需 1 条引导命令）
 
-要求 Python `>= 3.11` 与 [`uv`](https://docs.astral.sh/uv/)：
+> **到底需要配几个登录？** 只需 **1 个必选登录（Google Cloud）**；不需要 `gcloud application-default login`（ADC），公开开源模型**无需** HuggingFace Token（仅带 `🔒` 的 Gated 模型需要），也无需手动去 GCP 控制台开 API 或建仓库。完整图文说明见 [`docs/SETUP.md`](docs/SETUP.md)。
+
+要求 Python `>= 3.11`、[`uv`](https://docs.astral.sh/uv/) 与 `gcloud`（`brew install --cask google-cloud-sdk`）：
 
 ```bash
-# 克隆后安装依赖（含开发测试依赖）
-uv sync --extra dev
-
-# 通过 uv 直接启动全屏 TUI 或查看 CLI 帮助
-uv run crgpu
-uv run crgpu --help
-
-# 或安装为本地全局命令行工具
+# 1. 安装 crgpu 为本地全局命令
 uv tool install --force --editable .
+
+# 2. 首次使用只需跑这一条命令（自动复用已有登录态/代理 -> 选项目 -> 自动开 API 与建 AR 仓库 -> HF 授权可回车跳过）
+crgpu setup
+
+# 3. 直接启动全屏控制台挑模型、看显存与 tok/s 预测、一键部署！
 crgpu
 ```
+
+<details>
+<summary>开发模式运行（不安装全局工具）</summary>
+
+```bash
+uv sync --extra dev
+uv run crgpu setup
+uv run crgpu
+```
+
+</details>
 
 ---
 
@@ -137,20 +148,19 @@ crgpu predict --size-gb 3.19 --mmproj-gb 0.85 --gpu rtx6000-48g --json
 
 所有子命令均支持非交互参数及 `--json` 输出纯净、无 ANSI 转义字符的机器可读 JSON，便于脚本与 CI/CD 集成。
 
-### 1. Google Cloud 鉴权引导、环境体检与配置 (`gcp-login` / `doctor` / `init`)
+### 1. 一键引导、体检与精细配置 (`setup` / `doctor` / `gcp-login` / `init`)
 
 ```bash
-# 首次使用强烈推荐：一键引导 Google 浏览器登录 -> 选择 GCP 项目 -> 开启必需 API 与 AR 仓库
-crgpu gcp-login
+# 新手一站式入口：登录 Google -> 选项目 -> 自动开 API 与建 AR 仓 -> 可选 HF Token（回车跳过）
+crgpu setup
+crgpu setup --no-browser          # 远程 SSH / 无浏览器环境
 
-# 远程 SSH 无浏览器环境
-crgpu gcp-login --no-browser
-
-# 随时一键检查 gcloud / Google 账号 / 项目结算 / API / AR / HF 授权是否全部就绪
+# 随时一键检查 Google Cloud + HF 授权与基础设施是否全部就绪
 crgpu doctor
 crgpu doctor --json
 
-# 或手动初始化/调整 ~/.config/crgpu/config.toml（含可选 post_deploy_hook）
+# 单独重登/切换 GCP 项目，或手动调整 config.toml（含可选 post_deploy_hook）
+crgpu gcp-login --reauth
 crgpu init \
   --project my-gcp-project \
   --region us-central1 \

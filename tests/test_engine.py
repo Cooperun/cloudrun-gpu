@@ -485,3 +485,35 @@ def test_gcp_doctor_and_bootstrap_guides_unauthenticated_and_ready_states(setup)
     assert report_ok.ok is True
     assert report_ok.active_account == "dev@example.com"
     assert report_ok.missing_apis == [] and report_ok.missing_ar_repos == []
+
+
+def test_crgpu_setup_command_and_local_hf_token_detection(setup, monkeypatch):
+    from typer.testing import CliRunner
+
+    from crgpu.cli import app, set_engine_factory
+
+    engine, gcloud, *_ = setup
+    gcloud.resolve_binary.return_value = "/usr/local/bin/gcloud"
+    gcloud.active_account.return_value = "dev@example.com"
+    gcloud.configured_default_project.return_value = "auto-proj"
+    gcloud.list_projects.return_value = [{"project_id": "auto-proj", "name": "Auto", "project_number": "1122334455"}]
+    gcloud.describe_project.return_value = {"projectId": "auto-proj", "projectNumber": "1122334455"}
+    gcloud.is_billing_enabled.return_value = True
+    gcloud.list_enabled_services.return_value = {"run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com"}
+    gcloud.list_ar_repo_names.return_value = {"crgpu-models", "ghcr-proxy"}
+    gcloud.ensure_ar_repo.return_value = False
+
+    monkeypatch.setenv("HF_TOKEN", "hf_LocalCachedToken123456")
+    tok, src = engine.detect_local_hf_token()
+    assert tok == "hf_LocalCachedToken123456" and "HF_TOKEN" in src
+
+    set_engine_factory(lambda: engine)
+    try:
+        res = CliRunner().invoke(app, ["setup", "--yes", "--skip-hf", "--json"])
+        assert res.exit_code == 0, res.stdout
+        payload = json.loads(res.stdout)
+        assert payload["ok"] is True
+        assert payload["bootstrap"]["project_id"] == "auto-proj"
+        assert "hf_LocalCachedToken123456" not in res.stdout
+    finally:
+        set_engine_factory(None)

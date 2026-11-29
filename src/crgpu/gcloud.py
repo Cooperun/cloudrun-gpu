@@ -386,15 +386,29 @@ def render_cloudrun_service_yaml(
     })
 
 
+_COMMON_GCLOUD_PATHS = (
+    "/opt/homebrew/share/google-cloud-sdk/bin/gcloud",
+    "/usr/local/share/google-cloud-sdk/bin/gcloud",
+    "~/google-cloud-sdk/bin/gcloud",
+    "/opt/homebrew/bin/gcloud",
+)
+
+
 class Gcloud:
     def __init__(self, config: GlobalConfig, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None):
         self.config = config
         self._run = runner or subprocess.run
 
     def resolve_binary(self) -> str:
-        """Return configured or PATH-discovered gcloud binary path, or empty string if missing."""
+        """Return configured, PATH-discovered, or common-location gcloud binary path."""
         raw = self.config.gcloud_bin or os.environ.get("CRGPU_GCLOUD_BIN") or shutil.which("gcloud") or ""
-        return os.path.expanduser(raw) if raw else ""
+        if raw:
+            return os.path.expanduser(raw)
+        for candidate in _COMMON_GCLOUD_PATHS:
+            expanded = os.path.expanduser(candidate)
+            if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+                return expanded
+        return ""
 
     def build_env(self, *, sensitive: bool = False) -> dict[str, str]:
         env = os.environ.copy()
@@ -653,6 +667,19 @@ class Gcloud:
         )
         lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
         return lines[0] if lines else ""
+
+    def configured_default_project(self) -> str:
+        """Return gcloud's currently configured default project, or empty string."""
+        try:
+            out = self._call(
+                ["config", "get-value", "core/project"],
+                include_project=False,
+                timeout=15,
+            )
+        except GcloudError:
+            return ""
+        val = (out or "").strip()
+        return "" if (not val or val == "(unset)") else val
 
     def list_projects(self, *, limit: int = 20) -> list[dict[str, str]]:
         """List accessible GCP projects (`projectId`, `name`, `projectNumber`)."""

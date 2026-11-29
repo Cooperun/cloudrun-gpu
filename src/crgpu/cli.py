@@ -345,7 +345,8 @@ app = typer.Typer(
     name="crgpu",
     help=(
         "GCP Cloud Run GPU 无服务器模型生命周期管理工具。\n\n"
-        "在交互终端中直接运行 `crgpu` 或 `crgpu ui` 即可进入全屏分栏控制台（Services 批量休眠 / Deploy Studio 实时选模限预算 / 显存与吞吐预测）；"
+        "首次使用只需运行一次 `crgpu setup` 完成一键引导，之后直接运行 `crgpu` 进入全屏分栏控制台"
+        "（Services 批量休眠 / Deploy Studio 实时选模限预算 / 显存与吞吐预测）；"
         "也支持完整非交互子命令、生命周期 Hook 与 `--json` 自动化。"
     ),
     no_args_is_help=False,
@@ -861,6 +862,194 @@ def gcp_login_cmd(
             _emit_json({"ok": final_report.ok, "bootstrap": boot_info, "doctor": final_report})
             return
         console.print(render_doctor_report(final_report))
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+@app.command("setup")
+def setup_cmd(
+    project: Annotated[
+        str | None,
+        typer.Option("--project", help="可选：直接指定 GCP Project ID（留空时自动探测或列出供选）。"),
+    ] = None,
+    region: Annotated[
+        str | None,
+        typer.Option("--region", help="GCP 区域（默认 us-central1）。"),
+    ] = None,
+    max_hourly: Annotated[
+        float | None,
+        typer.Option("--max-hourly", help="默认小时账单硬上限（USD/h，默认 2.0）。"),
+    ] = None,
+    no_browser: Annotated[
+        bool,
+        typer.Option("--no-browser", help="远程 SSH / 无浏览器环境使用授权码完成 Google 登录。"),
+    ] = False,
+    skip_hf: Annotated[
+        bool,
+        typer.Option("--skip-hf", help="跳过可选的 HuggingFace 授权步骤（公开开源模型无需登录）。"),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="尽量复用本机已探测到的账号/项目与默认参数，减少确认交互。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """首次使用一站式引导（只需运行这一条命令）：自动复用本机登录态 -> 绑定 GCP 项目并初始化 API/AR -> 可选跳过 HF 登录。"""
+    import os
+
+    try:
+        if max_hourly is not None:
+            _require_positive_float("--max-hourly", max_hourly)
+
+        engine = get_engine()
+        cfg = engine.load_config()
+        console = get_console()
+
+        if not json_output:
+            console.print(
+                Panel(
+                    "只需 [bold cyan]1 个必选登录（Google Cloud）[/bold cyan] 即可部署全部公开开源 GGUF 模型。\n"
+                    "[dim]• 不需要配 gcloud application-default (ADC)\n"
+                    "• 公开模型无需配置 HuggingFace Token（仅带 🔒 的 Gated 仓库需要）\n"
+                    "• 本向导会自动复用你本机已有的登录态、代理与默认项目[/dim]",
+                    title="🚀 crgpu 3 分钟零门槛一键引导",
+                    border_style="cyan",
+                    expand=False,
+                )
+            )
+
+        # Auto-detect proxy from environment if not configured yet
+        if not cfg.proxy_url:
+            env_proxy = (
+                os.environ.get("HTTPS_PROXY")
+                or os.environ.get("https_proxy")
+                or os.environ.get("HTTP_PROXY")
+                or os.environ.get("http_proxy")
+                or ""
+            ).strip()
+            if env_proxy and "@" not in env_proxy:
+                cfg.proxy_url = env_proxy
+                engine.save_config(cfg)
+                if not json_output:
+                    console.print(f"[dim]▸ 已自动识别本机代理: {safe_markup(env_proxy)}[/dim]")
+
+        # ---------------- Step 1/3: Google Cloud CLI & OAuth ----------------
+        if not json_output:
+            console.print("\n[bold cyan][1/3] 检查 Google Cloud CLI 与账号登录[/bold cyan]")
+        report = engine.gcp_doctor()
+        if not report.gcloud_path:
+            raise GcloudError(
+                "未检测到 gcloud CLI。请先安装 Google Cloud CLI：\n"
+                "  macOS: brew install --cask google-cloud-sdk\n"
+                "  官方文档: https://cloud.google.com/sdk/docs/install\n"
+                "安装完成后重新运行 `crgpu setup` 即可。"
+            )
+        if not cfg.gcloud_bin and report.gcloud_path:
+            cfg.gcloud_bin = report.gcloud_path
+            engine.save_config(cfg)
+
+        if report.active_account:
+            if not json_output:
+                console.print(f"[green]✓ 已自动复用 Google 账号: {safe_markup(report.active_account)}（无需重复登录）[/green]")
+        else:
+            if json_output:
+                raise AuthError("尚未登录 Google Cloud，请在交互终端运行 `crgpu setup`。")
+            console.print("[cyan]▸ 即将打开浏览器完成 Google 官方登录（仅需这一次）...[/cyan]")
+            rc = engine.gcp_interactive_login(no_browser=no_browser)
+            if rc != 0:
+                raise AuthError(f"Google Cloud 登录未完成（退出码 {rc}）。")
+
+        # ---------------- Step 2/3: Project + Hourly Cap + Auto Bootstrap ----------------
+        if not json_output:
+            console.print("\n[bold cyan][2/3] 绑定 GCP 项目并自动初始化 API / 镜像仓[/bold cyan]")
+        default_gcloud_proj = engine.configured_default_gcp_project() if hasattr(engine, "configured_default_gcp_project") else ""
+        chosen_project = (project or "").strip()
+        if not chosen_project:
+            existing_valid = cfg.project_id if (cfg.project_id and cfg.project_id != "my-gcp-project") else default_gcloud_proj
+            projects = engine.list_gcp_projects(limit=20)
+            if not projects and not existing_valid:
+                raise CrGpuError(
+                    "当前账号下未找到可用 GCP 项目。请先前往 https://console.cloud.google.com/projectcreate 创建一个项目并关联结算账号。"
+                )
+            if yes or json_output:
+                chosen_project = existing_valid or projects[0]["project_id"]
+            elif len(projects) == 1:
+                chosen_project = projects[0]["project_id"]
+                console.print(f"[green]✓ 自动选中唯一项目: {safe_markup(chosen_project)}[/green]")
+            else:
+                default_idx = 1
+                for idx, item in enumerate(projects, start=1):
+                    mark = " (推荐)" if item["project_id"] == existing_valid else ""
+                    if mark:
+                        default_idx = idx
+                    console.print(
+                        f"  [bold]{idx}.[/bold] {safe_markup(item['project_id'])} "
+                        f"[dim]({safe_markup(item['name'])} · #{safe_markup(item['project_number'])}){mark}[/dim]"
+                    )
+                raw_choice = typer.prompt("选择项目编号或直接回车使用推荐项目", default=str(default_idx)).strip()
+                if raw_choice.isdigit() and 1 <= int(raw_choice) <= len(projects):
+                    chosen_project = projects[int(raw_choice) - 1]["project_id"]
+                else:
+                    chosen_project = raw_choice
+
+        chosen_region = (region or cfg.region or "us-central1").strip()
+        chosen_cap = max_hourly if max_hourly is not None else cfg.default_max_hourly_usd
+        if not yes and not json_output:
+            if max_hourly is None:
+                chosen_cap = typer.prompt("默认小时账单硬上限 (USD/h，回车默认 2.0 覆盖 L4 与 48G RTX6000)", default=chosen_cap, type=float)
+                _require_positive_float("--max-hourly", chosen_cap)
+        cfg.default_max_hourly_usd = chosen_cap
+        engine.save_config(cfg)
+
+        boot_info = engine.bootstrap_gcp(
+            project_id=chosen_project,
+            region=chosen_region,
+            on_progress=_make_progress_printer(json_output=json_output),
+        )
+
+        # ---------------- Step 3/3: Optional HuggingFace Auth ----------------
+        hf_info: dict[str, Any] = {"skipped": True}
+        if not json_output:
+            console.print("\n[bold cyan][3/3] HuggingFace 授权（可选 —— 公开模型无需配置，直接回车即可跳过）[/bold cyan]")
+        if cfg.hf_token_secret_name:
+            hf_info = {"skipped": False, "already_configured": True, "username": cfg.hf_username}
+            if not json_output:
+                console.print(f"[green]✓ 已复用 HuggingFace 授权 (@{safe_markup(cfg.hf_username or cfg.hf_token_secret_name)})[/green]")
+        elif not skip_hf and not yes and not json_output:
+            local_tok, tok_source = engine.detect_local_hf_token() if hasattr(engine, "detect_local_hf_token") else ("", "")
+            if local_tok:
+                reuse = typer.confirm(
+                    f"检测到本机已有 HuggingFace Token ({tok_source})，要一键同步给云端构建（解锁 🔒 模型）吗？",
+                    default=True,
+                )
+                if reuse:
+                    hf_info = engine.configure_hf_auth(local_tok, on_progress=_make_progress_printer(json_output=False))
+                    console.print(f"[green]✓ 已自动复用并同步 HF 授权 (@{safe_markup(hf_info['username'])})[/green]")
+            else:
+                console.print("[dim]90%+ 开源 GGUF 无需登录即可直接部署；以后遇到带 🔒 的模型也可在 TUI 按 h 随时补配。[/dim]")
+                raw_hf = typer.prompt("粘贴 HuggingFace Read Token（或直接回车跳过）", default="", hide_input=True, show_default=False).strip()
+                if raw_hf:
+                    hf_info = engine.configure_hf_auth(raw_hf, on_progress=_make_progress_printer(json_output=False))
+                    console.print(f"[green]✓ HF 授权已配置 (@{safe_markup(hf_info['username'])})[/green]")
+                else:
+                    console.print("[dim]▸ 已跳过 HuggingFace 授权（所有公开开源模型已可直接部署）。[/dim]")
+
+        final_report = engine.gcp_doctor()
+        if json_output:
+            _emit_json({"ok": final_report.ok, "bootstrap": boot_info, "hf": hf_info, "doctor": final_report})
+            return
+
+        console.print("")
+        console.print(render_doctor_report(final_report))
+        if final_report.ok:
+            console.print(
+                "\n[bold green]🎉 全部就绪！现在直接运行 `crgpu` 即可进入全屏控制台挑选并部署开源模型。[/bold green]"
+            )
     except typer.Exit:
         raise
     except Exception as exc:

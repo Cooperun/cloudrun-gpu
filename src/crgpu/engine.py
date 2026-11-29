@@ -157,6 +157,27 @@ class CrGpuEngine:
         cfg.hf_username = ""
         self.save_config(cfg)
 
+    def detect_local_hf_token(self) -> tuple[str, str]:
+        """Detect an existing local HF token from HF_TOKEN env or huggingface-cli cache."""
+        import os
+
+        env_tok = (os.environ.get("HF_TOKEN") or "").strip()
+        if len(env_tok) >= 8:
+            return env_tok, "环境变量 HF_TOKEN"
+        cache_file = Path("~/.cache/huggingface/token").expanduser()
+        try:
+            if cache_file.is_file():
+                tok = cache_file.read_text(encoding="utf-8").strip()
+                if len(tok) >= 8:
+                    return tok, "~/.cache/huggingface/token"
+        except OSError:
+            pass
+        return "", ""
+
+    def configured_default_gcp_project(self) -> str:
+        """Return gcloud's default project if already configured on this machine."""
+        return self._gcloud.configured_default_project()
+
     def gcp_interactive_login(self, *, no_browser: bool = False) -> int:
         """Launch official `gcloud auth login` interactively in the terminal."""
         return self._gcloud.run_interactive_login(no_browser=no_browser)
