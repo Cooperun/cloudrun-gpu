@@ -1,4 +1,4 @@
-"""Keychain storage compatible with the resman API credential namespace."""
+"""OS Keychain credential storage supporting generic `keychain://crgpu/api/<name>` and custom namespaces."""
 
 from __future__ import annotations
 
@@ -10,21 +10,33 @@ from collections.abc import Callable
 
 from .contracts import AuthError, RunnerType
 
-_REF_PREFIX = "keychain://resman/api/"
-_ENCODED_PREFIX = "resman:utf8:b64:"
+_DEFAULT_NAMESPACE = "crgpu"
+_ENCODED_PREFIX = "crgpu:utf8:b64:"
+_LEGACY_ENCODED_PREFIX = "resman:utf8:b64:"
 REDACTED = "<REDACTED_FROM_KEYCHAIN>"
+
+_REF_RE = re.compile(r"keychain://([a-z][a-z0-9_-]{1,31})/api/([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})")
+
+
+def parse_keychain_ref(ref: str) -> tuple[str, str]:
+    """Parse `keychain://<namespace>/api/<account>` into `(namespace, account)`."""
+    match = _REF_RE.fullmatch(ref)
+    if not match:
+        raise AuthError(
+            "Expected a Keychain reference in the form keychain://<namespace>/api/<service-key> "
+            "(e.g. keychain://crgpu/api/my-model)."
+        )
+    return match[1], match[2]
 
 
 def keychain_account(ref: str) -> str:
-    match = re.fullmatch(r"keychain://resman/api/([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})", ref)
-    if not match:
-        raise AuthError("Expected a Keychain reference in the form keychain://resman/api/<service-key>.")
-    return match[1]
+    _, account = parse_keychain_ref(ref)
+    return account
 
 
-def service_key_ref(name: str) -> str:
-    ref = f"{_REF_PREFIX}crgpu-{name}"
-    keychain_account(ref)
+def service_key_ref(name: str, *, namespace: str = _DEFAULT_NAMESPACE) -> str:
+    ref = f"keychain://{namespace}/api/crgpu-{name}"
+    parse_keychain_ref(ref)
     return ref
 
 
@@ -58,33 +70,38 @@ class Keychain:
             raise AuthError("Unable to access macOS Keychain.") from None
 
     def get(self, ref: str) -> str | None:
-        account = keychain_account(ref)
-        result = self._call(["find-generic-password", "-s", "resman.api", "-a", account, "-w"])
+        namespace, account = parse_keychain_ref(ref)
+        service = f"{namespace}.api"
+        result = self._call(["find-generic-password", "-s", service, "-a", account, "-w"])
         if result.returncode == 44:
-            result = self._call(["find-generic-password", "-s", f"resman/api/{account}", "-w"])
+            result = self._call(["find-generic-password", "-s", f"{namespace}/api/{account}", "-w"])
         if result.returncode == 44:
             return None
         if result.returncode:
             raise AuthError("Unable to read the API key from macOS Keychain.")
         value = result.stdout.removesuffix("\n")
-        if value.startswith(_ENCODED_PREFIX):
-            try:
-                value = base64.b64decode(value[len(_ENCODED_PREFIX):], validate=True).decode()
-            except ValueError:
-                raise AuthError("Invalid API key encoding in macOS Keychain.") from None
+        for prefix in (_ENCODED_PREFIX, _LEGACY_ENCODED_PREFIX):
+            if value.startswith(prefix):
+                try:
+                    value = base64.b64decode(value[len(prefix):], validate=True).decode()
+                except ValueError:
+                    raise AuthError("Invalid API key encoding in macOS Keychain.") from None
+                break
         if not value:
             raise AuthError("The API key stored in macOS Keychain is empty.")
         return value
 
     def set(self, ref: str, secret: str) -> None:
-        account = keychain_account(ref)
+        namespace, account = parse_keychain_ref(ref)
         if not secret:
             raise AuthError("The API key must be nonempty.")
+        prefix = _LEGACY_ENCODED_PREFIX if namespace == "resman" else _ENCODED_PREFIX
         value = secret
-        if not secret.isascii() or not secret.isprintable() or secret.startswith(_ENCODED_PREFIX):
-            value = _ENCODED_PREFIX + base64.b64encode(secret.encode()).decode()
+        if not secret.isascii() or not secret.isprintable() or secret.startswith((_ENCODED_PREFIX, _LEGACY_ENCODED_PREFIX)):
+            value = prefix + base64.b64encode(secret.encode()).decode()
+        service = f"{namespace}.api"
         # The interactive command reads hex from stdin, keeping credentials out of argv.
-        command = f"add-generic-password -U -s resman.api -a {account} -X {value.encode().hex()}\n"
+        command = f"add-generic-password -U -s {service} -a {account} -X {value.encode().hex()}\n"
         if len(command) >= 4096:
             raise AuthError("The API key exceeds the macOS Keychain command limit.")
         if self._call(["-i"], command=command).returncode:

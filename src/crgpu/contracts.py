@@ -143,10 +143,16 @@ class GlobalConfig:
     proxy_url: str = ""                   # e.g. "http://127.0.0.1:7890"
     regional_memory_quota_gi: int = 40    # us-central1 default quota
     billing_hard_cap_name: str = ""       # Optional GCP Billing hard spend cap label
-    new_api_url: str = "http://127.0.0.1:3000"
-    new_api_creds_file: str = "~/.config/new-api/credentials.txt"
-    new_api_gateway_env: str = "~/.config/new-api/gateway.env"
-    resman_project_dir: str = ""          # Optional resman project directory
+    # Generic lifecycle hooks (shell command/script path; receives safe CRGPU_* env vars, never raw keys)
+    post_deploy_hook: str = ""
+    post_wake_hook: str = ""
+    post_sleep_hook: str = ""
+    # Optional OpenAI gateway adapter ("none" by default for clean open-source usage; supports "new-api")
+    gateway_type: str = "none"
+    new_api_url: str = ""
+    new_api_creds_file: str = ""
+    new_api_gateway_env: str = ""
+    resman_project_dir: str = ""
     default_max_hourly_usd: float = 2.0
 
 
@@ -195,8 +201,9 @@ class DeployRequest:
     concurrency: int = 4
     timeout_seconds: int = 600
     extra_env: dict[str, str] = field(default_factory=dict)
-    register_new_api: bool = True
-    sync_resman: bool = True
+    run_hooks: bool = True
+    register_new_api: bool = False
+    sync_resman: bool = False
     reuse_existing_key: bool = True
     dry_run: bool = False
 
@@ -210,7 +217,7 @@ class ServiceRecord:
     preset_id: str
     runner: RunnerType
     auth_mode: AuthMode
-    secret_ref: str                       # e.g. "keychain://resman/api/crgpu-qwen38-27b"
+    secret_ref: str                       # e.g. "keychain://crgpu/api/crgpu-my-model"
     model_alias: str
     region: str
     project_id: str

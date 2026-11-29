@@ -6,14 +6,19 @@ import httpx
 import pytest
 
 from crgpu.contracts import AuthError, AuthMode, CrGpuError, GlobalConfig, RunnerType, ServiceRecord
-from crgpu.integrations import NewApiClient, ResmanClient, read_gateway_token
+from crgpu.integrations import HookRunner, NewApiClient, ResmanClient, read_gateway_token
 
 
 @pytest.fixture
 def config(tmp_path):
     credentials = tmp_path / "credentials.txt"
     credentials.write_text("后台地址：http://127.0.0.1:3000\n管理员：admin\n密码：mock-password\n")
-    return GlobalConfig(new_api_creds_file=str(credentials), resman_project_dir=str(tmp_path))
+    return GlobalConfig(
+        gateway_type="new-api",
+        new_api_url="http://127.0.0.1:3000",
+        new_api_creds_file=str(credentials),
+        resman_project_dir=str(tmp_path),
+    )
 
 
 @pytest.fixture
@@ -108,3 +113,35 @@ def test_resman_collect_is_nonfatal(config):
     assert sync.sync_new_api() is False
     assert sync.sync_new_api() is False
     assert run.call_args.args[0] == ["uv", "run", "--project", config.resman_project_dir, "resman", "collect", "newapi"]
+
+
+def test_hook_runner_passes_safe_env_without_shell_or_secrets(record):
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    runner = HookRunner(fake_run)
+    ok = runner.run("/usr/local/bin/notify --tag gpu", event="deploy", record=record)
+    assert ok is True
+    assert captured["cmd"] == ["/usr/local/bin/notify", "--tag", "gpu"]
+    assert "shell" not in captured["kwargs"]
+    env = captured["kwargs"]["env"]
+    assert env["CRGPU_EVENT"] == "deploy"
+    assert env["CRGPU_SERVICE_NAME"] == record.name
+    assert env["CRGPU_SERVICE_URL"] == record.url
+    assert env["CRGPU_MODEL_ALIAS"] == record.model_alias
+    assert env["CRGPU_SECRET_REF"] == record.secret_ref
+    assert "LLAMA_API_KEY" not in env
+
+
+def test_hook_runner_handles_empty_nonzero_and_missing(record):
+    runner_empty = HookRunner()
+    assert runner_empty.run("", event="deploy", record=record) is False
+
+    bad_run = Mock(side_effect=[subprocess.CompletedProcess([], 2, "", "boom"), FileNotFoundError("missing")])
+    runner = HookRunner(bad_run)
+    assert runner.run("missing-script.sh", event="sleep", record=record) is False
+    assert runner.run("missing-script.sh", event="sleep", record=record) is False

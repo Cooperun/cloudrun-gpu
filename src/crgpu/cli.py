@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
@@ -32,6 +33,8 @@ from crgpu.contracts import (
     ServiceNotFoundError,
 )
 from crgpu.hf_catalog import CATEGORY_META, ModelCategory
+from crgpu.perf import predict_performance
+from crgpu.tui import CrGpuApp, get_hf_catalog
 from crgpu.ui import (
     USD_TO_CNY,
     apply_sidecar_overhead,
@@ -47,6 +50,7 @@ from crgpu.ui import (
     render_deploy_result,
     render_error,
     render_guard_ticks,
+    render_performance_table,
     render_presets_table,
     render_sleep_result,
     render_status_table,
@@ -54,17 +58,14 @@ from crgpu.ui import (
     render_wake_result,
     safe_markup,
 )
-from crgpu.wizard import (
-    get_hf_catalog,
-    get_prompt_driver,
-    interactive_deploy_flow,
-    is_interactive_tty,
-    pick_gpu_with_budget,
-    pick_hf_model_from_catalog,
-    pick_hourly_budget,
-    pick_managed_service,
-    run_main_menu,
-)
+
+
+def is_interactive_tty() -> bool:
+    """Return True only when both stdin and stdout are attached to an interactive TTY."""
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
 
 # ---------------------------------------------------------------------------
 # Lazy Engine Factory (supports FakeEngine injection in tests)
@@ -110,6 +111,12 @@ _SIDECAR_ONLY_RUNNERS = (RunnerType.OLLAMA, RunnerType.CUSTOM)
 def _require_positive_float(flag: str, value: float) -> float:
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{flag} 必须是大于 0 的有限数值（当前值: {value}）。")
+    return value
+
+
+def _require_non_negative_float(flag: str, value: float) -> float:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{flag} 必须是大于等于 0 的有限数值（当前值: {value}）。")
     return value
 
 
@@ -337,8 +344,8 @@ app = typer.Typer(
     name="crgpu",
     help=(
         "GCP Cloud Run GPU 无服务器模型生命周期管理工具。\n\n"
-        "在交互终端中直接运行 `crgpu` 或 `crgpu menu` 即可进入方向键选择式控制台（选模型、看预算、选卡型、一键拉起/挂起）；"
-        "也支持完整非交互子命令与 `--json` 自动化。"
+        "在交互终端中直接运行 `crgpu` 或 `crgpu ui` 即可进入全屏分栏控制台（Services 批量休眠 / Deploy Studio 实时选模限预算 / 显存与吞吐预测）；"
+        "也支持完整非交互子命令、生命周期 Hook 与 `--json` 自动化。"
     ),
     no_args_is_help=False,
     pretty_exceptions_enable=False,
@@ -350,6 +357,11 @@ def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"crgpu {__version__}")
         raise typer.Exit(code=EXIT_OK)
+
+
+def _launch_tui(*, initial_tab: str = "tab-services") -> None:
+    engine = get_engine()
+    CrGpuApp(engine, initial_tab=initial_tab).run()
 
 
 @app.callback(invoke_without_command=True)
@@ -366,17 +378,12 @@ def main(
         ),
     ] = False,
 ) -> None:
-    """crgpu 命令行主入口（交互终端下无参数运行直接进入方向键控制台）。"""
+    """crgpu 命令行主入口（交互终端下无参数运行直接进入全屏 Textual 控制台）。"""
     if ctx.invoked_subcommand is not None:
         return
     if is_interactive_tty():
         try:
-            engine = get_engine()
-            run_main_menu(
-                engine,
-                on_progress=_make_progress_printer(json_output=False),
-                run_guard_fn=_run_guard_loop,
-            )
+            _launch_tui(initial_tab="tab-services")
         except typer.Exit:
             raise
         except Exception as exc:
@@ -385,20 +392,151 @@ def main(
     typer.echo(ctx.get_help())
 
 
-@app.command("menu")
-def menu_cmd() -> None:
-    """启动方向键选择式交互控制台（选模型 / 设小时预算 / 选卡型 / 勾选部署与批量休眠）。"""
+@app.command("ui")
+def ui_cmd(
+    tab: Annotated[
+        str,
+        typer.Option(
+            "--tab",
+            help="初始打开的面板：services / deploy / matrix。",
+        ),
+    ] = "services",
+) -> None:
+    """启动全屏分栏 Textual TUI（Services / Deploy Studio / Budget & Perf）。"""
+    tab_map = {
+        "services": "tab-services",
+        "deploy": "tab-deploy",
+        "matrix": "tab-matrix",
+    }
     try:
-        engine = get_engine()
-        run_main_menu(
-            engine,
-            on_progress=_make_progress_printer(json_output=False),
-            run_guard_fn=_run_guard_loop,
-        )
+        if tab not in tab_map:
+            raise ValueError(f"无效的 --tab 值 '{tab}'，可选: services / deploy / matrix。")
+        _launch_tui(initial_tab=tab_map[tab])
     except typer.Exit:
         raise
     except Exception as exc:
         _fail_with_error(exc, json_output=False)
+
+
+@app.command("menu")
+def menu_cmd() -> None:
+    """`crgpu ui` 别名：启动全屏分栏交互控制台。"""
+    try:
+        _launch_tui(initial_tab="tab-services")
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=False)
+
+
+@app.command("predict")
+def predict_cmd(
+    size_gb: Annotated[
+        float,
+        typer.Option("--size-gb", "-s", help="模型权重文件体积（GB，如 Q6_K 27B 约 24.8）。"),
+    ],
+    mmproj_gb: Annotated[
+        float,
+        typer.Option("--mmproj-gb", help="可选多模态 mmproj 文件体积（GB，如 0.93）。"),
+    ] = 0.0,
+    gpu: Annotated[
+        str | None,
+        typer.Option("--gpu", "--preset", help="指定单个 GPU 卡型（留空自动对比全部卡型）。"),
+    ] = None,
+    ctx_size: Annotated[
+        int,
+        typer.Option("--ctx-size", help="上下文长度（默认 32768）。"),
+    ] = 32768,
+    n_parallel: Annotated[
+        int,
+        typer.Option("--n-parallel", help="并行推理槽位数（默认 2）。"),
+    ] = 2,
+    model: Annotated[
+        str,
+        typer.Option("--model", help="可选模型名提示（如 Qwen3-Coder-30B-A3B，用于自动识别 MoE 活跃参数）。"),
+    ] = "",
+    max_hourly: Annotated[
+        float | None,
+        typer.Option("--max-hourly", help="按小时账单上限（USD/h）标注卡型是否超预算。"),
+    ] = None,
+    zonal: Annotated[
+        bool,
+        typer.Option("--zonal/--no-zonal", help="按开启区域冗余计价（默认关闭省 ~36%）。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """预测不同 GPU 卡型下的显存占用、吐字速度 (tok/s)、Prefill 与 Zstd 冷启动耗时。"""
+    try:
+        _require_positive_float("--size-gb", size_gb)
+        _require_non_negative_float("--mmproj-gb", mmproj_gb)
+        _require_positive_int("--ctx-size", ctx_size)
+        _require_positive_int("--n-parallel", n_parallel)
+        if max_hourly is not None:
+            _require_positive_float("--max-hourly", max_hourly)
+
+        engine = get_engine()
+        if gpu:
+            presets = [engine.get_preset(gpu)]
+        else:
+            presets = engine.list_presets()
+
+        estimates = {
+            p.id: engine.estimate_cost(p.id, max_instances=1, zonal_redundancy=zonal)
+            for p in presets
+        }
+        predictions = [
+            predict_performance(
+                p.id,
+                weight_gb=size_gb,
+                mmproj_gb=mmproj_gb,
+                ctx_size=ctx_size,
+                n_parallel=n_parallel,
+                model_hint=model,
+            )
+            for p in presets
+        ]
+
+        if json_output:
+            items: list[dict[str, Any]] = []
+            for pred in predictions:
+                est = estimates[pred.preset_id]
+                entry: dict[str, Any] = {
+                    "preset_id": pred.preset_id,
+                    "estimate": asdict(est),
+                    "prediction": asdict(pred),
+                }
+                if max_hourly is not None:
+                    entry["within_budget"] = est.max_total_usd_per_hour <= max_hourly + 1e-9
+                items.append(entry)
+            _emit_json(
+                {
+                    "model": model,
+                    "weight_gb": size_gb,
+                    "mmproj_gb": mmproj_gb,
+                    "ctx_size": ctx_size,
+                    "n_parallel": n_parallel,
+                    "max_hourly_usd": max_hourly,
+                    "zonal_redundancy": zonal,
+                    "predictions": items,
+                }
+            )
+            return
+
+        get_console().print(
+            render_performance_table(
+                predictions,
+                estimates,
+                max_hourly_usd=max_hourly,
+                model_label=model,
+            )
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
 
 
 @app.command("catalog")
@@ -439,17 +577,9 @@ def catalog_cmd(
         label, _, _ = CATEGORY_META[category]
         get_console().print(render_catalog_table(models, title=label, fetched_live=fetched_live))
         if is_interactive_tty() and models:
-            driver = get_prompt_driver()
-            go = driver.confirm("要从这些模型里选一个直接进入 5 步引导式部署吗？", default=False)
-            if go:
-                picked = pick_hf_model_from_catalog(engine, driver, initial_category=category)
-                if picked is not None:
-                    interactive_deploy_flow(
-                        engine,
-                        driver,
-                        on_progress=_make_progress_printer(json_output=False),
-                        preselected_model=picked,
-                    )
+            get_console().print(
+                "[dim]💡 提示：运行 `crgpu ui --tab deploy` 可在全屏 Deploy Studio 中直接选行解析量化、看实时显存/速度预测并部署。[/dim]"
+            )
     except typer.Exit:
         raise
     except Exception as exc:
@@ -494,17 +624,9 @@ def search_cmd(
             render_catalog_table(models, title=f"HuggingFace 实时搜索: {query}", fetched_live=True)
         )
         if is_interactive_tty():
-            driver = get_prompt_driver()
-            go = driver.confirm("要从中选一个直接解析量化文件并进入部署引导吗？", default=False)
-            if go:
-                picked = pick_hf_model_from_catalog(engine, driver, initial_query=query)
-                if picked is not None:
-                    interactive_deploy_flow(
-                        engine,
-                        driver,
-                        on_progress=_make_progress_printer(json_output=False),
-                        preselected_model=picked,
-                    )
+            get_console().print(
+                "[dim]💡 提示：运行 `crgpu ui --tab deploy` 按 `/` 可在全屏 TUI 中实时搜索并直接选量化部署。[/dim]"
+            )
     except typer.Exit:
         raise
     except Exception as exc:
@@ -536,21 +658,37 @@ def init_cmd(
         int | None,
         typer.Option("--memory-quota", help="区域内存配额（GiB，us-central1 默认 40）。"),
     ] = None,
+    post_deploy_hook: Annotated[
+        str | None,
+        typer.Option("--post-deploy-hook", help="通用部署后生命周期 Hook 命令/脚本路径（接收 CRGPU_* 安全环境变量）。"),
+    ] = None,
+    post_wake_hook: Annotated[
+        str | None,
+        typer.Option("--post-wake-hook", help="通用唤醒后生命周期 Hook 命令/脚本路径。"),
+    ] = None,
+    post_sleep_hook: Annotated[
+        str | None,
+        typer.Option("--post-sleep-hook", help="通用休眠后生命周期 Hook 命令/脚本路径。"),
+    ] = None,
+    gateway_type: Annotated[
+        str | None,
+        typer.Option("--gateway-type", help="可选网关适配器类型：none（默认）/ new-api。"),
+    ] = None,
     new_api_url: Annotated[
         str | None,
-        typer.Option("--new-api-url", help="local-new-api 服务地址。"),
+        typer.Option("--new-api-url", help="可选：外部 New API 网关服务地址。"),
     ] = None,
     new_api_creds: Annotated[
         str | None,
-        typer.Option("--new-api-creds", help="local-new-api 凭据文件路径。"),
+        typer.Option("--new-api-creds", help="可选：外部 New API 网关凭据文件路径。"),
     ] = None,
     new_api_env: Annotated[
         str | None,
-        typer.Option("--new-api-env", help="local-new-api gateway.env 路径。"),
+        typer.Option("--new-api-env", help="可选：外部 New API gateway.env 路径。"),
     ] = None,
     resman_dir: Annotated[
         str | None,
-        typer.Option("--resman-dir", help="resman 资源台账项目目录。"),
+        typer.Option("--resman-dir", help="可选：外部资产台账项目目录。"),
     ] = None,
     yes: Annotated[
         bool,
@@ -567,6 +705,8 @@ def init_cmd(
             _require_positive_float("--default-max-hourly", default_max_hourly)
         if memory_quota is not None:
             _require_positive_int("--memory-quota", memory_quota)
+        if gateway_type is not None and gateway_type not in {"none", "new-api"}:
+            raise ValueError(f"无效的 --gateway-type 值 '{gateway_type}'，可选: none / new-api。")
 
         engine = get_engine()
         try:
@@ -586,6 +726,14 @@ def init_cmd(
             cfg.default_max_hourly_usd = default_max_hourly
         if memory_quota is not None:
             cfg.regional_memory_quota_gi = memory_quota
+        if post_deploy_hook is not None:
+            cfg.post_deploy_hook = post_deploy_hook
+        if post_wake_hook is not None:
+            cfg.post_wake_hook = post_wake_hook
+        if post_sleep_hook is not None:
+            cfg.post_sleep_hook = post_sleep_hook
+        if gateway_type is not None:
+            cfg.gateway_type = gateway_type
         if new_api_url is not None:
             cfg.new_api_url = new_api_url
         if new_api_creds is not None:
@@ -622,17 +770,10 @@ def init_cmd(
                     default=cfg.regional_memory_quota_gi,
                     type=int,
                 )
-            if new_api_url is None:
-                cfg.new_api_url = typer.prompt("local-new-api 地址", default=cfg.new_api_url)
-            if new_api_creds is None:
-                cfg.new_api_creds_file = typer.prompt(
-                    "local-new-api 凭据文件路径",
-                    default=cfg.new_api_creds_file,
-                )
-            if resman_dir is None:
-                cfg.resman_project_dir = typer.prompt(
-                    "resman 项目路径",
-                    default=cfg.resman_project_dir,
+            if post_deploy_hook is None:
+                cfg.post_deploy_hook = typer.prompt(
+                    "部署后 Hook 命令/脚本（可选，留空跳过，示例见 examples/hooks/）",
+                    default=cfg.post_deploy_hook,
                 )
 
         _require_positive_float("--default-max-hourly", cfg.default_max_hourly_usd)
@@ -970,22 +1111,30 @@ def deploy_cmd(
             rich_help_panel="推理与鉴权参数",
         ),
     ] = "",
+    run_hooks: Annotated[
+        bool,
+        typer.Option(
+            "--run-hooks/--no-run-hooks",
+            help="部署后自动执行 config.toml 中配置的 post_deploy_hook 生命周期脚本（仅传安全环境变量，不含明文密钥）。",
+            rich_help_panel="生态集成与输出",
+        ),
+    ] = True,
     register_newapi: Annotated[
         bool,
         typer.Option(
             "--register-newapi/--no-register-newapi",
-            help="部署后自动注册/更新 local-new-api 渠道。",
+            help="可选适配器：部署后自动注册/更新外部 New API 网关渠道（需先在配置中开启 gateway_type=new-api 或 new_api_url）。",
             rich_help_panel="生态集成与输出",
         ),
-    ] = True,
+    ] = False,
     sync_resman: Annotated[
         bool,
         typer.Option(
             "--sync-resman/--no-sync-resman",
-            help="部署后自动同步 resman 资源台账。",
+            help="可选适配器：部署后自动同步外部资产台账（需先配置 resman_project_dir）。",
             rich_help_panel="生态集成与输出",
         ),
-    ] = True,
+    ] = False,
     dry_run: Annotated[
         bool,
         typer.Option(
@@ -1034,20 +1183,23 @@ def deploy_cmd(
         engine = get_engine()
         cfg = engine.load_config()
         interactive = not yes and not json_output
-        use_arrow_ui = interactive and is_interactive_tty()
 
-        # When invoked as bare `crgpu deploy` in a real TTY, launch the full arrow-key wizard.
-        if use_arrow_ui and not resolved_name and not resolved_image and not gpu and max_hourly is None and not dry_run:
-            interactive_deploy_flow(
-                engine,
-                get_prompt_driver(),
-                on_progress=_make_progress_printer(json_output=False),
-            )
+        # When invoked as bare `crgpu deploy` in a real TTY, open Deploy Studio directly.
+        if (
+            interactive
+            and is_interactive_tty()
+            and not resolved_name
+            and not resolved_image
+            and not gpu
+            and max_hourly is None
+            and not dry_run
+        ):
+            _launch_tui(initial_tab="tab-deploy")
             return
 
         if not resolved_name:
             if interactive:
-                resolved_name = typer.prompt("Cloud Run 服务名称 (如 qwen38-27b)").strip()
+                resolved_name = typer.prompt("Cloud Run 服务名称 (如 my-model)").strip()
             else:
                 raise ValueError("非交互模式下必须指定 --name。")
 
@@ -1060,13 +1212,7 @@ def deploy_cmd(
         resolved_max_hourly = max_hourly
         if resolved_max_hourly is None:
             default_cap = cfg.default_max_hourly_usd
-            if use_arrow_ui and not dry_run:
-                picked_cap = pick_hourly_budget(get_prompt_driver(), default_cap=default_cap)
-                if picked_cap is None:
-                    get_console().print("[yellow]已取消部署。[/yellow]")
-                    raise typer.Exit(code=EXIT_OK)
-                resolved_max_hourly = picked_cap
-            elif interactive and not dry_run:
+            if interactive and not dry_run:
                 resolved_max_hourly = typer.prompt(
                     "小时账单硬上限 (USD/h)",
                     default=default_cap,
@@ -1079,20 +1225,7 @@ def deploy_cmd(
 
         resolved_preset = gpu
         if not resolved_preset:
-            if use_arrow_ui:
-                picked_gpu = pick_gpu_with_budget(
-                    engine,
-                    get_prompt_driver(),
-                    max_hourly_usd=resolved_max_hourly,
-                    zonal=zonal,
-                    max_instances=max_instances,
-                    sidecar=is_sidecar,
-                )
-                if picked_gpu is None:
-                    get_console().print("[yellow]已取消部署。[/yellow]")
-                    raise typer.Exit(code=EXIT_OK)
-                resolved_preset, resolved_max_hourly, zonal = picked_gpu
-            elif interactive:
+            if interactive:
                 resolved_preset = _prompt_select_preset(
                     engine,
                     max_hourly_usd=resolved_max_hourly,
@@ -1153,6 +1286,7 @@ def deploy_cmd(
             n_parallel=n_parallel,
             reasoning_effort=reasoning_effort,
             max_instances=max_instances,
+            run_hooks=run_hooks,
             register_new_api=register_newapi,
             sync_resman=sync_resman,
             dry_run=dry_run,
@@ -1215,7 +1349,7 @@ def adopt_cmd(
         str,
         typer.Option(
             "--secret-ref",
-            help="凭据位置引用（如 keychain://resman/api/crgpu-xxx；严禁填写明文密钥）。",
+            help="凭据位置引用（如 keychain://crgpu/api/crgpu-xxx；兼容 keychain://resman/api/...；严禁填写明文密钥）。",
         ),
     ],
     model_alias: Annotated[
@@ -1224,7 +1358,7 @@ def adopt_cmd(
     ] = "",
     channel_id: Annotated[
         int | None,
-        typer.Option("--channel-id", help="关联的 local-new-api 渠道 ID。"),
+        typer.Option("--channel-id", help="可选：关联的外部 OpenAI 网关渠道 ID。"),
     ] = None,
     json_output: Annotated[
         bool,
@@ -1361,7 +1495,7 @@ def _run_guard_loop(
 def wake_cmd(
     name: Annotated[
         str | None,
-        typer.Argument(help="需要拉起的托管服务名称（交互终端留空时弹出方向键列表选择）。"),
+        typer.Argument(help="需要拉起的托管服务名称（也可直接运行 `crgpu` 在全屏 TUI 中选行按 w 唤醒）。"),
     ] = None,
     timeout: Annotated[
         int,
@@ -1395,13 +1529,7 @@ def wake_cmd(
 
         engine = get_engine()
         if not resolved_name:
-            if not json_output and is_interactive_tty():
-                picked = pick_managed_service(engine, get_prompt_driver(), prompt_title="选择要唤醒的托管模型：")
-                if not picked:
-                    raise typer.Exit(code=EXIT_OK)
-                resolved_name = picked
-            else:
-                raise ValueError("非交互模式下必须指定服务名称。")
+            raise ValueError("请指定服务名称（如 `crgpu wake <name>`），或直接运行 `crgpu` 在全屏 TUI 中选行唤醒。")
         name = resolved_name
         started = time.monotonic()
 
@@ -1487,11 +1615,11 @@ def wake_cmd(
 def sleep_cmd(
     name: Annotated[
         str | None,
-        typer.Argument(help="需要立即休眠停费的服务名称（交互终端留空时弹出方向键列表选择）。"),
+        typer.Argument(help="需要立即休眠停费的服务名称（也可直接运行 `crgpu` 勾选多台按 s 批量休眠）。"),
     ] = None,
     disable_channel: Annotated[
         bool,
-        typer.Option("--disable-channel", help="同时禁用 local-new-api 中关联的渠道。"),
+        typer.Option("--disable-channel", help="可选：同时禁用外部 New API 网关中关联的渠道。"),
     ] = False,
     yes: Annotated[
         bool,
@@ -1507,13 +1635,7 @@ def sleep_cmd(
     try:
         engine = get_engine()
         if not resolved_name:
-            if not json_output and not yes and is_interactive_tty():
-                picked = pick_managed_service(engine, get_prompt_driver(), prompt_title="选择要立即休眠停费的模型：")
-                if not picked:
-                    raise typer.Exit(code=EXIT_OK)
-                resolved_name = picked
-            else:
-                raise ValueError("非交互模式下必须指定服务名称。")
+            raise ValueError("请指定服务名称（如 `crgpu sleep <name>`），或直接运行 `crgpu` 在全屏 TUI 中勾选批量休眠。")
         name = resolved_name
 
         if not yes and not json_output:
@@ -1637,7 +1759,7 @@ def status_cmd(
 def test_cmd(
     name: Annotated[
         str | None,
-        typer.Argument(help="待测试的托管服务名称（交互终端留空时弹出方向键列表选择）。"),
+        typer.Argument(help="待测试的托管服务名称（也可直接运行 `crgpu` 选行按 t 测速）。"),
     ] = None,
     prompt: Annotated[
         str,
@@ -1649,7 +1771,7 @@ def test_cmd(
     ] = 64,
     via_newapi: Annotated[
         bool,
-        typer.Option("--via-newapi", help="通过 local-new-api 网关链路执行测试。"),
+        typer.Option("--via-newapi", help="可选：通过外部 New API 网关链路执行测试。"),
     ] = False,
     json_output: Annotated[
         bool,
@@ -1663,13 +1785,7 @@ def test_cmd(
 
         engine = get_engine()
         if not resolved_name:
-            if not json_output and is_interactive_tty():
-                picked = pick_managed_service(engine, get_prompt_driver(), prompt_title="选择要端到端测试的模型：")
-                if not picked:
-                    raise typer.Exit(code=EXIT_OK)
-                resolved_name = picked
-            else:
-                raise ValueError("非交互模式下必须指定服务名称。")
+            raise ValueError("请指定服务名称（如 `crgpu test <name>`），或直接运行 `crgpu` 在全屏 TUI 中选行按 t 测速。")
         name = resolved_name
         record = engine.get_service(name)
         result = engine.test_service(

@@ -150,6 +150,55 @@ class NewApiClient:
             self._set_status(client, channel_id, enabled)
 
 
+class HookRunner:
+    """Generic lifecycle hook executor (post_deploy / post_wake / post_sleep).
+
+    Passes safe service metadata via `CRGPU_*` environment variables and NEVER
+    exposes plaintext API keys in argv or environment.
+    """
+
+    def __init__(self, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None):
+        self._run = runner or subprocess.run
+
+    def run(self, hook_cmd: str, *, event: str, record: ServiceRecord) -> bool:
+        raw = hook_cmd.strip()
+        if not raw:
+            return False
+        try:
+            argv = [str(Path(part).expanduser()) if idx == 0 and part.startswith("~") else part for idx, part in enumerate(shlex.split(raw))]
+        except ValueError:
+            return False
+        if not argv:
+            return False
+        import os
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "CRGPU_EVENT": event,
+                "CRGPU_SERVICE_NAME": record.name,
+                "CRGPU_SERVICE_URL": record.url,
+                "CRGPU_MODEL_ALIAS": record.model_alias,
+                "CRGPU_PRESET_ID": record.preset_id,
+                "CRGPU_AUTH_MODE": record.auth_mode.value,
+                "CRGPU_SECRET_REF": record.secret_ref,
+                "CRGPU_MAX_HOURLY": str(record.budget.max_hourly_usd),
+            }
+        )
+        try:
+            result = self._run(
+                argv,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
+
+
 class ResmanClient:
     def __init__(self, config: GlobalConfig, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None):
         self.config = config

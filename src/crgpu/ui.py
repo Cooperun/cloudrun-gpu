@@ -495,11 +495,15 @@ def render_deploy_plan(
         storage_desc = "按镜像体积 $0.10/GB/月 (首 0.5 GB 免费)"
     grid.add_row("预计 AR 月存储", storage_desc)
 
-    integrations = (
-        f"local-new-api: {'自动注册' if req.register_new_api else '跳过'} · "
-        f"resman: {'自动同步' if req.sync_resman else '跳过'}"
-    )
-    grid.add_row("生态集成", integrations)
+    if req.register_new_api or req.sync_resman:
+        parts = []
+        if req.register_new_api:
+            parts.append("gateway: 自动注册")
+        if req.sync_resman:
+            parts.append("inventory: 自动同步")
+        grid.add_row("可选集成", " · ".join(parts))
+    else:
+        grid.add_row("生命周期 Hook", "按 ~/.config/crgpu/config.toml 配置自动触发" if req.run_hooks else "已跳过")
 
     if req.extra_env:
         safe_pairs = []
@@ -969,8 +973,21 @@ def render_config_summary(cfg: GlobalConfig, *, saved_path: str = "") -> Panel:
         f"${cfg.default_max_hourly_usd:.2f}/h ({format_cny(cfg.default_max_hourly_usd)}/h)",
     )
     grid.add_row("区域内存配额", f"{cfg.regional_memory_quota_gi} GiB")
-    grid.add_row("local-new-api", safe_markup(f"{cfg.new_api_url} (凭据: {cfg.new_api_creds_file})"))
-    grid.add_row("resman 目录", safe_markup(cfg.resman_project_dir))
+    if cfg.post_deploy_hook or cfg.post_sleep_hook or cfg.post_wake_hook:
+        hooks = [
+            f"{k}={v}"
+            for k, v in (
+                ("deploy", cfg.post_deploy_hook),
+                ("wake", cfg.post_wake_hook),
+                ("sleep", cfg.post_sleep_hook),
+            )
+            if v
+        ]
+        grid.add_row("生命周期 Hook", safe_markup(" · ".join(hooks)))
+    if cfg.gateway_type != "none" or cfg.new_api_url:
+        grid.add_row("可选网关插件", safe_markup(f"{cfg.gateway_type} ({cfg.new_api_url or '未设地址'})"))
+    if cfg.resman_project_dir:
+        grid.add_row("可选台账同步", safe_markup(cfg.resman_project_dir))
 
     return Panel(grid, title="✅ crgpu 全局配置已保存", border_style="green", expand=False)
 
@@ -1082,4 +1099,61 @@ def render_gguf_files_table(
             f"${f.storage_usd_per_month:.2f}/月",
             safe_markup(f.path),
         )
+    return table
+
+
+def render_performance_table(
+    predictions: list[Any],
+    estimates: dict[str, CostEstimate],
+    *,
+    max_hourly_usd: float | None = None,
+    model_label: str = "",
+) -> Table:
+    """Render calibrated GPU deployment performance, VRAM fit, and cost comparison."""
+    first = predictions[0] if predictions else None
+    subtitle = (
+        f"{model_label + ' · ' if model_label else ''}"
+        f"权重 {first.weight_gb:.2f} GB"
+        + (f" + mmproj {first.mmproj_gb:.2f} GB" if first and first.mmproj_gb > 0 else "")
+        + (f" · ctx={first.ctx_size}" if first else "")
+    )
+    table = Table(
+        title=safe_markup(f"部署性能与显存预测 ({subtitle})"),
+        caption="基于官方显存带宽 (L4 300 GB/s · 0.5x RTX Pro 6000 ~799 GB/s · 1x 1,597 GB/s) 与实机基准校准，误差约 ±15%",
+        box=box.HEAVY_HEAD,
+        header_style="bold cyan",
+    )
+    table.add_column("GPU 卡型", style="bold", no_wrap=True)
+    table.add_column("小时价", justify="right", overflow="fold")
+    if max_hourly_usd is not None:
+        table.add_column("预算", justify="center", no_wrap=True)
+    table.add_column("显存占用预测", overflow="fold")
+    table.add_column("预测生成", justify="right", style="bold green", no_wrap=True)
+    table.add_column("预测 Prefill", justify="right", overflow="fold")
+    table.add_column("冷启 / 唤醒", justify="right", overflow="fold")
+
+    for pred in predictions:
+        est = estimates[pred.preset_id]
+        fit_style = "green" if pred.vram_fit == "comfortable" else ("yellow" if pred.vram_fit == "tight" else "bold red")
+        fit_label = "充裕" if pred.vram_fit == "comfortable" else ("偏紧" if pred.vram_fit == "tight" else "OOM!")
+        vram_cell = Text(
+            f"{pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f}G ({pred.vram_ratio:.0%} {fit_label})",
+            style=fit_style,
+        )
+        row: list[Any] = [
+            pred.preset_id,
+            f"${est.max_total_usd_per_hour:.2f}/h ({format_cny(est.max_total_usd_per_hour)})",
+        ]
+        if max_hourly_usd is not None:
+            ok = est.max_total_usd_per_hour <= max_hourly_usd + 1e-9
+            row.append(Text("✅ 内", style="green") if ok else Text(f"❌ +${est.max_total_usd_per_hour - max_hourly_usd:.2f}", style="red"))
+        row.extend(
+            [
+                vram_cell,
+                f"{pred.decode_tok_s_low:.0f}–{pred.decode_tok_s_high:.0f} tok/s",
+                f"{pred.prefill_tok_s_low:.0f}–{pred.prefill_tok_s_high:.0f}/s",
+                f"~{pred.cold_load_sec:.0f}s / ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s",
+            ]
+        )
+        table.add_row(*row)
     return table

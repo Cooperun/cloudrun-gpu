@@ -21,16 +21,19 @@ def test_native_runner_key_env(runner, expected):
     assert runner_api_key_env(RunnerType(runner)) == expected
 
 
-def test_keychain_resman_namespace_and_key_through_stdin():
+def test_keychain_crgpu_default_and_legacy_resman_namespace_through_stdin():
     fake_key = "fake-key-for-testing"
     run = Mock(side_effect=[subprocess.CompletedProcess([], 0, fake_key + "\n", ""), subprocess.CompletedProcess([], 0, "", "")])
     keychain = Keychain(run)
+    # Backward-compatible read of legacy resman namespace
     assert keychain.get("keychain://resman/api/crgpu-legacy-demo") == fake_key
     assert run.call_args.args[0] == ["/usr/bin/security", "find-generic-password", "-s", "resman.api", "-a", "crgpu-legacy-demo", "-w"]
+    # New vendor-neutral default namespace: keychain://crgpu/api/crgpu-<name>
+    assert service_key_ref("example") == "keychain://crgpu/api/crgpu-example"
     keychain.set(service_key_ref("example"), fake_key)
     args, options = run.call_args
     assert args[0] == ["/usr/bin/security", "-i"]
-    assert options["input"].strip() == f"add-generic-password -U -s resman.api -a crgpu-example -X {fake_key.encode().hex()}"
+    assert options["input"].strip() == f"add-generic-password -U -s crgpu.api -a crgpu-example -X {fake_key.encode().hex()}"
 
 
 def test_keychain_missing_item_and_sanitized_failures():

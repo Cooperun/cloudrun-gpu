@@ -27,8 +27,9 @@ from .gcloud import (
     PROXY_KEY_ENV, Gcloud, build_image_uri, render_cloudbuild_yaml, render_cloudrun_service_yaml,
     resolve_image_uri, service_location, staging_objects,
 )
-from .integrations import GATEWAY_TOKEN_REF, NewApiClient, ResmanClient, read_gateway_token
+from .integrations import GATEWAY_TOKEN_REF, HookRunner, NewApiClient, ResmanClient, read_gateway_token
 from .models import LocalStore, safe_env_entry, service_to_dict, validate_service_name
+from .perf import PerformancePrediction, predict_performance as _predict_performance
 
 
 def _progress(callback: ProgressCallback | None, message: str) -> None:
@@ -40,6 +41,7 @@ class CrGpuEngine:
     def __init__(
         self, config_dir: Path | None = None, *, gcloud: Gcloud | None = None, keychain: Keychain | None = None,
         new_api: NewApiClient | None = None, resman: ResmanClient | None = None,
+        hook_runner: HookRunner | None = None,
         http_client_factory: Callable[..., httpx.Client] = httpx.Client,
         clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic,
         poll_wait: Callable[[float], None] = time.sleep,
@@ -50,10 +52,30 @@ class CrGpuEngine:
         self._keychain = keychain if keychain is not None else Keychain()
         self._new_api = new_api if new_api is not None else NewApiClient(self.config, http_client_factory)
         self._resman = resman if resman is not None else ResmanClient(self.config)
+        self._hooks = hook_runner if hook_runner is not None else HookRunner()
         self._http_client_factory = http_client_factory
         self._clock = clock
         self._monotonic = monotonic
         self._poll_wait = poll_wait
+
+    def predict_performance(
+        self,
+        preset_id: str,
+        *,
+        weight_gb: float,
+        mmproj_gb: float = 0.0,
+        ctx_size: int = 32768,
+        n_parallel: int = 2,
+        model_hint: str = "",
+    ) -> PerformancePrediction:
+        return _predict_performance(
+            preset_id,
+            weight_gb=weight_gb,
+            mmproj_gb=mmproj_gb,
+            ctx_size=ctx_size,
+            n_parallel=n_parallel,
+            model_hint=model_hint,
+        )
 
     def _timestamp(self) -> str:
         return datetime.fromtimestamp(self._clock(), timezone.utc).isoformat()
@@ -248,21 +270,29 @@ class CrGpuEngine:
             self._update_storage(record, warnings)
             self._store.upsert(record, secret=key)
 
+            use_gateway = req.register_new_api or (self.config.gateway_type == "new-api" and bool(self.config.new_api_url))
             registered = False
-            if req.register_new_api and key:
-                _progress(on_progress, "Registering the service with local-new-api.")
+            if use_gateway and key:
+                _progress(on_progress, "Registering the service with configured gateway adapter.")
                 try:
                     record.new_api_channel_id = self._new_api.upsert_channel(record, key)
                 except CrGpuError:
-                    warnings.append("Unable to register the service with local-new-api.")
+                    warnings.append("Unable to register the service with configured gateway adapter.")
                 else:
                     self._store.upsert(record, secret=key)
                     registered = True
             elif req.register_new_api:
-                warnings.append("local-new-api registration requires a Bearer or Sidecar API key.")
-            synced = req.sync_resman and self._resman.sync_new_api()
-            if req.sync_resman and not synced:
-                warnings.append("resman could not sync local-new-api channels.")
+                warnings.append("Gateway registration requires a Bearer or Sidecar API key.")
+
+            use_resman = req.sync_resman and bool(self.config.resman_project_dir.strip())
+            synced = use_resman and self._resman.sync_new_api()
+            if use_resman and not synced:
+                warnings.append("Configured inventory sync command failed.")
+
+            if req.run_hooks and self.config.post_deploy_hook.strip():
+                _progress(on_progress, "Running post_deploy_hook.")
+                if not self._hooks.run(self.config.post_deploy_hook, event="deploy", record=record):
+                    warnings.append("post_deploy_hook exited with a non-zero status.")
             return DeployResult(record, self._cost(record), True, registered, synced, warnings=warnings)
 
     def adopt(
@@ -358,6 +388,9 @@ class CrGpuEngine:
                     current.updated_at = self._timestamp()
                     self._store.upsert(current)
                     self._enable_channel(current, redeployed, warnings)
+                    if self.config.post_wake_hook.strip():
+                        if not self._hooks.run(self.config.post_wake_hook, event="wake", record=current):
+                            warnings.append("post_wake_hook exited with a non-zero status.")
         elif not warnings:
             warnings.append(f"Cloud Run health check did not become ready (last HTTP status: {code or 'unavailable'}).")
         return WakeResult(
@@ -416,7 +449,9 @@ class CrGpuEngine:
                 self._new_api.set_channel_enabled(record.new_api_channel_id, False)
                 channel_disabled = True
             except CrGpuError:
-                _progress(progress, "Unable to disable the local-new-api channel.")
+                _progress(progress, "Unable to disable the configured gateway channel.")
+        if deleted and self.config.post_sleep_hook.strip():
+            self._hooks.run(self.config.post_sleep_hook, event="sleep", record=record)
         saved = self._cost(record).max_total_usd_per_hour / 4 if deleted else 0.0
         return SleepResult(record.name, deleted, deleted, record.image, channel_disabled, saved)
 
@@ -502,6 +537,8 @@ class CrGpuEngine:
                     result.unauth_rejected_401 = unauth.status_code == 401
                 if via_new_api:
                     gateway = self.config.new_api_url.rstrip("/")
+                    if not gateway:
+                        raise CrGpuError("Gateway URL (new_api_url) is not configured in config.toml.")
                     gateway_headers = self._gateway_headers()
                     upstream_key = headers["Authorization"].removeprefix("Bearer ")
                     with self._http_client_factory(trust_env=False, follow_redirects=False) as local:

@@ -1,0 +1,957 @@
+"""Full-screen reactive Textual TUI for `crgpu` (k9s / posting style).
+
+Features:
+- Tab 1 (Services): Master-detail table with inline Space-bar multi-select, live right inspector,
+  single-key wake/sleep/test/guard/refresh, and non-blocking bottom activity log.
+- Tab 2 (Deploy Studio): Single-screen two-column workspace with category pills, live HuggingFace
+  search (`/`), real-time GGUF quantization inspector, GPU + hourly cap selector, and live
+  bandwidth-calibrated performance & VRAM prediction card.
+- Tab 3 (Budget & Perf): Interactive cross-GPU budget, VRAM fit, decode/prefill tok/s, and
+  cold-start comparison matrix.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from pathlib import Path
+from typing import Any, Callable
+
+from rich.markup import escape as escape_markup
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import (
+    Button,
+    Checkbox,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    Label,
+    RadioButton,
+    RadioSet,
+    RichLog,
+    Select,
+    Static,
+    TabbedContent,
+    TabPane,
+)
+
+from crgpu import __version__
+from crgpu.contracts import (
+    AuthMode,
+    BuildRequest,
+    CrGpuEngineProtocol,
+    CrGpuError,
+    DeployRequest,
+    GlobalConfig,
+    HourlyBudgetPolicy,
+    RunnerType,
+    RuntimeState,
+    ServiceStatus,
+)
+from crgpu.hf_catalog import (
+    CATEGORY_META,
+    CatalogModel,
+    GgufFileInfo,
+    HuggingFaceCatalog,
+    ModelCategory,
+    format_count,
+)
+from crgpu.perf import PerformancePrediction, predict_performance
+from crgpu.ui import USD_TO_CNY, apply_sidecar_overhead, mask_secret_ref, redact_text
+
+_CATALOG_FACTORY: Callable[[GlobalConfig], HuggingFaceCatalog] | None = None
+
+_MATRIX_SCENARIOS: list[tuple[str, tuple[float, float, int, str]]] = [
+    ("4B 多模态 · Q6_K (3.2 GB + mmproj)", (3.19, 0.85, 32768, "Gemma-3-4B")),
+    ("8B 轻量推理 · Q8_0 (8.7 GB)", (8.7, 0.0, 32768, "Qwen3-8B")),
+    ("14B 均衡主力 · Q6_K (12.1 GB)", (12.1, 0.0, 32768, "Qwen3-14B")),
+    ("27B 高精度多模态 · Q6_K_XL (24.8 GB)", (24.83, 0.93, 65536, "Qwen3.8-27B")),
+    ("30B MoE 代码 · 30B-A3B (22.0 GB)", (22.0, 0.0, 65536, "Qwen3-Coder-30B-A3B")),
+    ("70B 旗舰模型 · Q4_K_M (42.5 GB)", (42.5, 0.0, 32768, "Llama-3.3-70B")),
+]
+
+
+def set_catalog_factory(factory: Callable[[GlobalConfig], HuggingFaceCatalog] | None) -> None:
+    """Override the HuggingFace catalog factory (used by tests)."""
+    global _CATALOG_FACTORY
+    _CATALOG_FACTORY = factory
+
+
+def get_hf_catalog(config: GlobalConfig) -> HuggingFaceCatalog:
+    if _CATALOG_FACTORY is not None:
+        return _CATALOG_FACTORY(config)
+    return HuggingFaceCatalog(proxy_url=config.proxy_url)
+
+
+def _sanitize_name(seed: str) -> str:
+    clean = re.sub(r"[^a-z0-9-]+", "-", seed.lower()).strip("-")
+    if not clean or not clean[0].isalpha():
+        clean = f"m-{clean}" if clean else "gpu-model"
+    return clean[:49].rstrip("-")
+
+
+def _parse_pos_float(raw: str, fallback: float) -> float:
+    try:
+        v = float(raw.strip())
+        return v if math.isfinite(v) and v > 0 else fallback
+    except ValueError:
+        return fallback
+
+
+def _vram_bar(ratio: float, width: int = 12) -> str:
+    clamped = max(0.0, min(1.0, ratio))
+    filled = int(round(clamped * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+class CrGpuApp(App[None]):
+    """Full-screen keyboard-driven Textual TUI for Cloud Run GPU lifecycle & performance studio."""
+
+    TITLE = f"crgpu v{__version__}"
+    SUB_TITLE = "Cloud Run GPU · Serverless Control Plane"
+    CSS_PATH = Path(__file__).with_name("tui.tcss")
+
+    BINDINGS = [
+        Binding("1", "switch_tab('tab-services')", "Services"),
+        Binding("2", "switch_tab('tab-deploy')", "Deploy"),
+        Binding("3", "switch_tab('tab-matrix')", "Budget&Perf"),
+        Binding("space", "toggle_select_service", "勾选", show=True),
+        Binding("w", "wake_selected", "Wake"),
+        Binding("s", "sleep_selected", "Sleep"),
+        Binding("t", "test_selected", "Test"),
+        Binding("g", "guard_once", "Guard"),
+        Binding("r", "refresh_services", "Refresh"),
+        Binding("/", "focus_search", "Search"),
+        Binding("q", "quit", "Quit"),
+    ]
+
+    def __init__(self, engine: CrGpuEngineProtocol, *, initial_tab: str = "tab-services") -> None:
+        super().__init__()
+        self.engine = engine
+        self._initial_tab = initial_tab
+
+        # Services tab state
+        self._statuses: list[ServiceStatus] = []
+        self._checked_services: set[str] = set()
+        self._highlighted_service: str = ""
+
+        # Deploy studio state
+        self._active_category: str = "trending"
+        self._studio_items: list[dict[str, Any]] = []
+        self._selected_item: dict[str, Any] | None = None
+        self._quants: list[GgufFileInfo] = []
+        self._mmprojs: list[GgufFileInfo] = []
+        self._selected_quant: GgufFileInfo | None = None
+        self._selected_gpu: str = "rtx6000-48g"
+        self._deploy_blocked_reason: str = ""
+
+    def compose(self) -> ComposeResult:
+        cfg = self.engine.load_config()
+        yield Header(show_clock=True)
+        with TabbedContent(initial=self._initial_tab, id="main-tabs"):
+            # ==================== TAB 1: SERVICES ====================
+            with TabPane("1 · Services", id="tab-services"):
+                yield Static("", id="kpi-bar")
+                with Horizontal(id="services-split"):
+                    with Vertical(id="services-left") as left:
+                        left.border_title = "托管服务列表 (↑/↓ 浏览 · Space 勾选 · w 唤醒 · s 休眠 · t 测速)"
+                        yield DataTable(id="services-table", cursor_type="row")
+                    with VerticalScroll(id="services-right") as right:
+                        right.border_title = "实时详情与性能预测"
+                        yield Static("选择左侧任意服务查看详情。", id="service-inspector")
+                        with Horizontal(id="service-actions"):
+                            yield Button("Wake", id="btn-wake", variant="success", compact=True)
+                            yield Button("Sleep", id="btn-sleep", variant="warning", compact=True)
+                            yield Button("Test", id="btn-test", variant="primary", compact=True)
+                            yield Button("Guard", id="btn-guard", compact=True)
+                            yield Button("Refresh", id="btn-refresh", compact=True)
+                log = RichLog(id="activity-log", highlight=True, markup=True)
+                log.border_title = "实时操作日志 (异步执行，不卡界面)"
+                yield log
+
+            # ==================== TAB 2: DEPLOY STUDIO ====================
+            with TabPane("2 · Deploy Studio", id="tab-deploy"):
+                with Horizontal(id="deploy-split"):
+                    with Vertical(id="deploy-left"):
+                        with Horizontal(id="cat-bar"):
+                            yield Button("热门", id="cat-trending", classes="active-cat", compact=True)
+                            yield Button("推理", id="cat-general", compact=True)
+                            yield Button("代码", id="cat-coding", compact=True)
+                            yield Button("视觉", id="cat-vision", compact=True)
+                            yield Button("创意", id="cat-abliterated", compact=True)
+                            yield Button("L4轻模", id="cat-lightweight", compact=True)
+                            yield Button("本地AR", id="cat-local", compact=True)
+                        with Horizontal(id="search-row"):
+                            yield Input(
+                                placeholder="按 / 聚焦，搜 HuggingFace GGUF（如 qwen3 / deepseek / gemma）回车...",
+                                id="search-input",
+                            )
+                            yield Button("搜索", id="btn-search", variant="primary", compact=True)
+                        with Vertical(id="models-box") as mbox:
+                            mbox.border_title = "1. 模型仓库 / 本地镜像（↑/↓ 选行）"
+                            yield DataTable(id="models-table", cursor_type="row")
+                        with Vertical(id="quants-box") as qbox:
+                            qbox.border_title = "2. GGUF 量化档位（自动解析精确体积）"
+                            yield DataTable(id="quants-table", cursor_type="row")
+
+                    with VerticalScroll(id="deploy-right") as dright:
+                        dright.border_title = "3. 选卡 · 限预算 · 实时性能预测"
+                        yield Label("GPU 卡型预设：", classes="field-label")
+                        with RadioSet(id="gpu-radio"):
+                            yield RadioButton("l4-24g       · L4 24GB ($1.05/h)", id="gpu-l4-24g")
+                            yield RadioButton("rtx6000-48g  · RTX Pro 6000 48GB ($1.59/h)", id="gpu-rtx6000-48g", value=True)
+                            yield RadioButton("rtx6000-96g  · RTX Pro 6000 96GB ($3.19/h)", id="gpu-rtx6000-96g")
+
+                        yield Label("小时上限 (USD/h) & 服务名：", classes="field-label")
+                        with Horizontal(id="cap-row"):
+                            yield Input(value=f"{cfg.default_max_hourly_usd:.2f}", placeholder="USD/h", id="cap-input")
+                            yield Input(value="", placeholder="Cloud Run 服务名 (自动生成)", id="name-input")
+
+                        yield Static("", id="telemetry-card")
+
+                        yield Label("鉴权 & 推理思考：", classes="field-label")
+                        with Horizontal(id="select-row"):
+                            yield Select(
+                                [
+                                    ("Bearer Key", AuthMode.BEARER.value),
+                                    ("Sidecar Proxy", AuthMode.SIDECAR.value),
+                                    ("GCP IAM", AuthMode.IAM.value),
+                                ],
+                                value=AuthMode.BEARER.value,
+                                allow_blank=False,
+                                compact=True,
+                                id="auth-select",
+                            )
+                            yield Select(
+                                [
+                                    ("思考: low", "low"),
+                                    ("思考: none", "none"),
+                                    ("思考: medium", "medium"),
+                                    ("思考: 默认", ""),
+                                ],
+                                value="low",
+                                allow_blank=False,
+                                compact=True,
+                                id="reason-select",
+                            )
+
+                        with Horizontal(id="check-row"):
+                            yield Checkbox("mmproj", value=True, compact=True, id="chk-mmproj")
+                            yield Checkbox("区域冗余", value=False, compact=True, id="chk-zonal")
+                            yield Checkbox("清GCS", value=True, compact=True, id="chk-clean-gcs")
+
+                        with Horizontal(id="deploy-btn-row"):
+                            yield Button("Dry-Run YAML", id="btn-dry-run", compact=True)
+                            yield Button("构建并部署", id="btn-deploy", variant="success", compact=True)
+
+            # ==================== TAB 3: BUDGET & PERF MATRIX ====================
+            with TabPane("3 · Budget & Perf", id="tab-matrix"):
+                with Horizontal(id="matrix-controls"):
+                    yield Select(
+                        [(label, idx) for idx, (label, _) in enumerate(_MATRIX_SCENARIOS)],
+                        value=3,
+                        allow_blank=False,
+                        compact=True,
+                        id="matrix-model-select",
+                    )
+                    yield Input(value=f"{cfg.default_max_hourly_usd:.2f}", placeholder="预算 $/h", id="matrix-cap-input")
+                    yield Checkbox("区域冗余 (+36%)", value=False, compact=True, id="matrix-zonal")
+                yield DataTable(id="matrix-table", cursor_type="row")
+                yield Static("", id="matrix-notes")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._init_tables()
+        self._reload_services_table(refresh_live=False)
+        self._refresh_matrix()
+        self._load_category("trending", live=False)  # Instant curated render; user clicks or searches for live HF
+        self._focus_tab_primary_widget(self._initial_tab)
+        self._log("已进入 crgpu 全屏控制台。按 [bold cyan]1/2/3[/bold cyan] 切标签，按 [bold cyan]/[/bold cyan] 搜模型，[bold cyan]Space[/bold cyan] 勾选。")
+
+    def _focus_tab_primary_widget(self, tab_id: str) -> None:
+        target_map = {
+            "tab-services": "#services-table",
+            "tab-deploy": "#models-table",
+            "tab-matrix": "#matrix-table",
+        }
+        selector = target_map.get(tab_id)
+        if selector:
+            try:
+                self.query_one(selector).focus()
+            except Exception:
+                pass
+
+    def _init_tables(self) -> None:
+        stbl = self.query_one("#services-table", DataTable)
+        stbl.add_columns("选", "服务名", "状态", "卡型", "时价 / 上限", "AR 存储")
+
+        mtbl = self.query_one("#models-table", DataTable)
+        mtbl.add_columns("#", "模型仓库 / 镜像", "热度/来源", "推荐卡型")
+
+        qtbl = self.query_one("#quants-table", DataTable)
+        qtbl.add_columns("量化", "体积", "预估显存", "AR 月费", "文件名")
+
+        xtbl = self.query_one("#matrix-table", DataTable)
+        xtbl.add_columns("GPU 卡型", "显存 / 配置", "小时价", "预算状态", "显存占用预测", "预测生成速度", "预测 Prefill", "Zstd 冷启加载")
+
+    def _log(self, msg: str) -> None:
+        self.query_one("#activity-log", RichLog).write(msg)
+
+    # -----------------------------------------------------------------------
+    # Actions & Keybindings
+    # -----------------------------------------------------------------------
+
+    def action_switch_tab(self, tab_id: str) -> None:
+        self.query_one("#main-tabs", TabbedContent).active = tab_id
+        self._focus_tab_primary_widget(tab_id)
+
+    def action_focus_search(self) -> None:
+        self.query_one("#main-tabs", TabbedContent).active = "tab-deploy"
+        self.query_one("#search-input", Input).focus()
+
+    def action_toggle_select_service(self) -> None:
+        tabs = self.query_one("#main-tabs", TabbedContent)
+        if tabs.active != "tab-services" or not self._highlighted_service:
+            return
+        name = self._highlighted_service
+        if name in self._checked_services:
+            self._checked_services.remove(name)
+        else:
+            self._checked_services.add(name)
+        self._render_services_rows()
+
+    def action_refresh_services(self) -> None:
+        self._log("[cyan]▸ 正在刷新 Cloud Run 控制面状态（不唤醒 GPU）...[/cyan]")
+        self._bg_refresh_services()
+
+    def action_wake_selected(self) -> None:
+        if not self._highlighted_service:
+            self._log("[yellow]请先在 Services 表中选中一个服务。[/yellow]")
+            return
+        self._bg_wake(self._highlighted_service)
+
+    def action_sleep_selected(self) -> None:
+        targets = sorted(self._checked_services) if self._checked_services else ([self._highlighted_service] if self._highlighted_service else [])
+        if not targets:
+            self._log("[yellow]请先用 Space 勾选或高亮一个要休眠的服务。[/yellow]")
+            return
+        self._bg_sleep(targets)
+
+    def action_test_selected(self) -> None:
+        if not self._highlighted_service:
+            self._log("[yellow]请先选中一个服务再执行端到端测速。[/yellow]")
+            return
+        self._bg_test(self._highlighted_service)
+
+    def action_guard_once(self) -> None:
+        self._bg_guard_once()
+
+    # -----------------------------------------------------------------------
+    # Tab 1: Services Master-Detail Rendering & Workers
+    # -----------------------------------------------------------------------
+
+    def _reload_services_table(self, *, refresh_live: bool) -> None:
+        try:
+            self._statuses = self.engine.status(refresh_live=refresh_live)
+        except Exception as exc:
+            self._log(f"[red]加载服务失败: {escape_markup(redact_text(str(exc)))}[/red]")
+            self._statuses = []
+        self._update_kpi_bar()
+        self._render_services_rows()
+
+    def _update_kpi_bar(self) -> None:
+        cfg = self.engine.load_config()
+        running = sum(1 for s in self._statuses if s.live_state == RuntimeState.RUNNING)
+        sleeping = sum(1 for s in self._statuses if s.live_state == RuntimeState.SLEEPING)
+        total_gb = sum(s.record.storage_gb for s in self._statuses)
+        monthly = max(0.0, total_gb - 0.5) * 0.10 if total_gb > 0 else 0.0
+        hooks_note = "Hooks: 已配置" if (cfg.post_deploy_hook or cfg.gateway_type != "none") else "Hooks: 纯净模式"
+        self.query_one("#kpi-bar", Static).update(
+            f"[bold cyan]{escape_markup(cfg.project_id)}[/bold cyan] ({escape_markup(cfg.region)})  │  "
+            f"默认上限 [bold green]${cfg.default_max_hourly_usd:.2f}/h[/bold green]  │  "
+            f"配额 [bold]{cfg.regional_memory_quota_gi} GiB[/bold]  │  "
+            f"服务 [bold]{len(self._statuses)}[/bold] (在线 {running} / 休眠 {sleeping})  │  "
+            f"AR {total_gb:.1f} GB (≈${monthly:.2f}/月)  │  [dim]{hooks_note}[/dim]"
+        )
+
+    def _render_services_rows(self) -> None:
+        tbl = self.query_one("#services-table", DataTable)
+        prev_row = tbl.cursor_row
+        tbl.clear()
+        for st in self._statuses:
+            rec = st.record
+            mark = "[✓]" if rec.name in self._checked_services else "[ ]"
+            state_icon = {
+                RuntimeState.RUNNING: "● RUNNING",
+                RuntimeState.IDLE_ZERO: "◐ IDLE",
+                RuntimeState.SLEEPING: "○ SLEEP",
+                RuntimeState.UNKNOWN: "? UNKNOWN",
+            }.get(st.live_state, "?")
+            rate = f"${st.cost.max_total_usd_per_hour:.2f}/${rec.budget.max_hourly_usd:.2f}"
+            ar_str = f"{rec.storage_gb:.1f}G (${st.cost.storage_usd_per_month:.2f})" if rec.storage_gb > 0 else "-"
+            tbl.add_row(mark, rec.name, state_icon, rec.preset_id, rate, ar_str, key=rec.name)
+        if self._statuses:
+            target_row = min(prev_row, len(self._statuses) - 1) if prev_row >= 0 else 0
+            tbl.move_cursor(row=target_row)
+            self._highlighted_service = self._statuses[target_row].record.name
+            self._update_service_inspector(self._statuses[target_row])
+        else:
+            self._highlighted_service = ""
+            self.query_one("#service-inspector", Static).update(
+                "[dim]暂无已纳管服务。按 [bold cyan]2[/bold cyan] 进入 Deploy Studio 快速部署一个开源模型。[/dim]"
+            )
+
+    def _update_service_inspector(self, st: ServiceStatus) -> None:
+        rec = st.record
+        est_weight = max(1.0, rec.storage_gb - 2.6) if rec.storage_gb > 3.0 else 12.0
+        mm_gb = 0.9 if rec.mmproj_path else 0.0
+        pred = predict_performance(
+            rec.preset_id,
+            weight_gb=est_weight,
+            mmproj_gb=mm_gb,
+            ctx_size=rec.ctx_size,
+            n_parallel=rec.n_parallel,
+            model_hint=rec.model_alias or rec.name,
+        )
+        vram_color = "green" if pred.vram_fit == "comfortable" else ("yellow" if pred.vram_fit == "tight" else "red")
+        lines = [
+            f"[bold cyan]{escape_markup(rec.name)}[/bold cyan]  [dim]({escape_markup(rec.model_alias)})[/dim]",
+            f"状态: [bold]{st.live_state.value.upper()}[/bold]  ·  卡型: [bold]{rec.preset_id}[/bold]  ·  {rec.runner.value}",
+            f"单价: [bold green]${st.cost.max_total_usd_per_hour:.2f}/h[/bold green] (≈¥{st.cost.max_total_usd_per_hour * USD_TO_CNY:.1f}/h)  ·  上限: [bold]${rec.budget.max_hourly_usd:.2f}/h[/bold]",
+            f"会话: ${st.accrued_session_usd:.4f} ({st.budget_ratio:.0%})  ·  AR: {rec.storage_gb:.1f} GB (${st.cost.storage_usd_per_month:.2f}/月)",
+            f"鉴权: {rec.auth_mode.value}  ·  [dim]{escape_markup(mask_secret_ref(rec.secret_ref))}[/dim]",
+            f"端点: [dim]{escape_markup(st.live_url or '(已休眠)')}[/dim]",
+            "",
+            "[bold]▸ 性能估算 (校准模型)[/bold]",
+            f"  吐字速度: [bold green]{pred.decode_tok_s_low:.0f}–{pred.decode_tok_s_high:.0f} tok/s[/bold green]  ·  Prefill ~{pred.prefill_tok_s_low:.0f}–{pred.prefill_tok_s_high:.0f}",
+            f"  显存估算: [{vram_color}]{pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f} GiB [{_vram_bar(pred.vram_ratio)}] {pred.vram_ratio:.0%}[/{vram_color}]",
+            f"  Zstd 冷启: ~{pred.cold_load_sec:.0f}s (自动唤醒 ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s)",
+        ]
+        self.query_one("#service-inspector", Static).update("\n".join(lines))
+
+    @on(DataTable.RowHighlighted, "#services-table")
+    def _on_service_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key is None:
+            return
+        name = str(event.row_key.value)
+        self._highlighted_service = name
+        for st in self._statuses:
+            if st.record.name == name:
+                self._update_service_inspector(st)
+                break
+
+    @on(Button.Pressed, "#btn-wake")
+    def _btn_wake(self) -> None:
+        self.action_wake_selected()
+
+    @on(Button.Pressed, "#btn-sleep")
+    def _btn_sleep(self) -> None:
+        self.action_sleep_selected()
+
+    @on(Button.Pressed, "#btn-test")
+    def _btn_test(self) -> None:
+        self.action_test_selected()
+
+    @on(Button.Pressed, "#btn-guard")
+    def _btn_guard(self) -> None:
+        self.action_guard_once()
+
+    @on(Button.Pressed, "#btn-refresh")
+    def _btn_refresh(self) -> None:
+        self.action_refresh_services()
+
+    @work(thread=True)
+    def _bg_refresh_services(self) -> None:
+        statuses = self.engine.status(refresh_live=True)
+        self.call_from_thread(self._apply_statuses, statuses, "已刷新最新 Cloud Run 状态。")
+
+    def _apply_statuses(self, statuses: list[ServiceStatus], note: str) -> None:
+        self._statuses = statuses
+        self._update_kpi_bar()
+        self._render_services_rows()
+        self._log(f"[green]✓ {escape_markup(note)}[/green]")
+
+    @work(thread=True)
+    def _bg_wake(self, name: str) -> None:
+        self.call_from_thread(self._log, f"[cyan]⚡ 正在唤醒 {escape_markup(name)}...[/cyan]")
+        try:
+            res = self.engine.wake(name, timeout_seconds=180, on_progress=lambda m: self.call_from_thread(self._log, f"[dim]▸ {escape_markup(m)}[/dim]"))
+            msg = f"✓ {name} 已就绪 ({res.elapsed_seconds:.1f}s) -> {res.url}" if res.ready else f"⚠ {name} 未就绪 (HTTP {res.health_status_code})"
+            self.call_from_thread(self._log, f"[green]{escape_markup(msg)}[/green]" if res.ready else f"[yellow]{escape_markup(msg)}[/yellow]")
+        except Exception as exc:
+            self.call_from_thread(self._log, f"[red]✗ 唤醒失败: {escape_markup(redact_text(str(exc)))}[/red]")
+        self.call_from_thread(self._reload_services_table, refresh_live=False)
+
+    @work(thread=True)
+    def _bg_sleep(self, names: list[str]) -> None:
+        for name in names:
+            self.call_from_thread(self._log, f"[yellow]💤 正在休眠 {escape_markup(name)}...[/yellow]")
+            try:
+                res = self.engine.sleep(name, disable_new_api_channel=False)
+                self.call_from_thread(
+                    self._log,
+                    f"[green]✓ {escape_markup(name)} 已停机停表（预估省下尾费 ${res.estimated_saved_idle_usd:.3f}）[/green]",
+                )
+                self._checked_services.discard(name)
+            except Exception as exc:
+                self.call_from_thread(self._log, f"[red]✗ {escape_markup(name)} 休眠失败: {escape_markup(redact_text(str(exc)))}[/red]")
+        self.call_from_thread(self._reload_services_table, refresh_live=False)
+
+    @work(thread=True)
+    def _bg_test(self, name: str) -> None:
+        self.call_from_thread(self._log, f"[cyan]🧪 正在端到端验证 {escape_markup(name)} (/health + 401 + chat)...[/cyan]")
+        try:
+            res = self.engine.test_service(name)
+            tps = f"{res.tokens_per_sec:.1f} tok/s" if res.tokens_per_sec else "-"
+            status = "PASS" if (res.health_ok and res.chat_ok and not res.error) else f"FAIL ({res.error})"
+            self.call_from_thread(
+                self._log,
+                f"[green]✓ test {escape_markup(name)}: {escape_markup(status)} · 延迟 {res.chat_latency_ms:.0f}ms · {tps}[/green]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._log, f"[red]✗ 测试失败: {escape_markup(redact_text(str(exc)))}[/red]")
+
+    @work(thread=True)
+    def _bg_guard_once(self) -> None:
+        try:
+            ticks = self.engine.guard_once()
+            for t in ticks:
+                self.call_from_thread(
+                    self._log,
+                    f"[cyan]🛡️ guard {escape_markup(t.name)}[/cyan]: {t.action} · ${t.accrued_usd:.4f}/${t.max_hourly_usd:.2f} ({t.ratio:.0%})",
+                )
+        except Exception as exc:
+            self.call_from_thread(self._log, f"[red]✗ guard 失败: {escape_markup(redact_text(str(exc)))}[/red]")
+        self.call_from_thread(self._reload_services_table, refresh_live=False)
+
+    # -----------------------------------------------------------------------
+    # Tab 2: Deploy Studio (Catalog / Search / Quantization / Live Telemetry)
+    # -----------------------------------------------------------------------
+
+    def _set_active_cat_button(self, cat_key: str) -> None:
+        self._active_category = cat_key
+        for btn in self.query("#cat-bar Button"):
+            btn.set_class(btn.id == f"cat-{cat_key}", "active-cat")
+
+    @on(Button.Pressed, "#cat-bar Button")
+    def _on_cat_button(self, event: Button.Pressed) -> None:
+        btn_id = event.button.id or ""
+        cat_key = btn_id.removeprefix("cat-")
+        self._set_active_cat_button(cat_key)
+        if cat_key == "local":
+            self._load_local_images()
+        else:
+            self._load_category(cat_key, live=True)
+
+    @on(Button.Pressed, "#btn-search")
+    def _on_search_btn(self) -> None:
+        q = self.query_one("#search-input", Input).value.strip()
+        if q:
+            self._bg_search_hf(q)
+
+    @on(Input.Submitted, "#search-input")
+    def _on_search_submit(self, event: Input.Submitted) -> None:
+        q = event.value.strip()
+        if q:
+            self._bg_search_hf(q)
+
+    def _load_local_images(self) -> None:
+        list_fn = getattr(self.engine, "list_available_images", None)
+        items: list[dict[str, Any]] = []
+        if callable(list_fn):
+            try:
+                for img in list_fn(include_remote=False):
+                    items.append({"kind": "image", **img})
+            except Exception:
+                pass
+        self._apply_studio_models(items, title="本地 / AR 已有镜像")
+
+    def _load_category(self, cat_key: str, *, live: bool) -> None:
+        cat = ModelCategory(cat_key)
+        cfg = self.engine.load_config()
+        catalog = get_hf_catalog(cfg)
+        if not live:
+            models, _ = catalog.list_by_category(cat, limit=10, live=False)
+            self._apply_studio_models(
+                [{"kind": "hf", "model": m} for m in models],
+                title=f"{CATEGORY_META[cat][0]} (精选)",
+            )
+        else:
+            self._bg_fetch_category(cat)
+
+    @work(thread=True)
+    def _bg_fetch_category(self, cat: ModelCategory) -> None:
+        catalog = get_hf_catalog(self.engine.load_config())
+        models, live = catalog.list_by_category(cat, limit=10, live=True)
+        tag = "实时+精选" if live else "离线精选"
+        self.call_from_thread(
+            self._apply_studio_models,
+            [{"kind": "hf", "model": m} for m in models],
+            f"{CATEGORY_META[cat][0]} ({tag})",
+        )
+
+    @work(thread=True)
+    def _bg_search_hf(self, query: str) -> None:
+        catalog = get_hf_catalog(self.engine.load_config())
+        try:
+            models = catalog.search_models(query, limit=12)
+            self.call_from_thread(
+                self._apply_studio_models,
+                [{"kind": "hf", "model": m} for m in models],
+                f"HF 实时搜索: {query}",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._log, f"[red]HF 搜索失败: {escape_markup(str(exc))}[/red]")
+
+    def _apply_studio_models(self, items: list[dict[str, Any]], title: str) -> None:
+        self._studio_items = items
+        self.query_one("#models-box", Vertical).border_title = f"① {title} ({len(items)} 项)"
+        tbl = self.query_one("#models-table", DataTable)
+        tbl.clear()
+        for idx, item in enumerate(items):
+            if item["kind"] == "hf":
+                m: CatalogModel = item["model"]
+                heat = f"↓{format_count(m.downloads)}" if m.downloads else "⭐精选"
+                tbl.add_row(str(idx + 1), m.repo_id, heat, m.recommended_gpu, key=str(idx))
+            else:
+                gb = float(item.get("size_gb") or 0.0)
+                tbl.add_row(str(idx + 1), str(item.get("short_name", item["image"])), f"{gb:.1f} GB (AR)", "秒启", key=str(idx))
+        if items:
+            tbl.move_cursor(row=0)
+            self._select_studio_item(0)
+        else:
+            self._selected_item = None
+            self.query_one("#quants-table", DataTable).clear()
+            self._refresh_deploy_telemetry()
+
+    @on(DataTable.RowHighlighted, "#models-table")
+    def _on_model_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key is None:
+            return
+        self._select_studio_item(int(str(event.row_key.value)))
+
+    def _select_studio_item(self, idx: int) -> None:
+        if not 0 <= idx < len(self._studio_items):
+            return
+        item = self._studio_items[idx]
+        self._selected_item = item
+        self._quants = []
+        self._mmprojs = []
+        self._selected_quant = None
+        qtbl = self.query_one("#quants-table", DataTable)
+        qtbl.clear()
+
+        if item["kind"] == "image":
+            name_seed = str(item.get("service_name") or str(item.get("short_name", "")).split(":")[0])
+            self.query_one("#name-input", Input).value = _sanitize_name(name_seed)
+            self.query_one("#quants-box", Vertical).border_title = "② 已有 Zstd 镜像（无需重新构建）"
+            gb = float(item.get("size_gb") or 0.0)
+            qtbl.add_row("baked", f"{gb:.2f} GB" if gb else "-", "-", f"${max(0.0, gb - 0.5) * 0.10:.2f}/月", str(item["image"]), key="0")
+            self._refresh_deploy_telemetry()
+            return
+
+        m: CatalogModel = item["model"]
+        name_seed = m.repo_id.split("/", 1)[1].removesuffix("-GGUF").removesuffix("-gguf")
+        self.query_one("#name-input", Input).value = _sanitize_name(name_seed)
+        self.query_one("#quants-box", Vertical).border_title = f"② 正在解析 {m.repo_id} 的 GGUF 文件..."
+        self._bg_inspect_ggufs(m.repo_id, m.default_gguf)
+
+    @work(thread=True, exclusive=True)
+    def _bg_inspect_ggufs(self, repo_id: str, default_gguf: str) -> None:
+        catalog = get_hf_catalog(self.engine.load_config())
+        try:
+            weights, mmprojs = catalog.inspect_repo_ggufs(repo_id)
+            self.call_from_thread(self._apply_quants, repo_id, weights[:12], mmprojs, default_gguf)
+        except Exception as exc:
+            self.call_from_thread(
+                self._apply_quants_fallback,
+                repo_id,
+                default_gguf,
+                str(exc),
+            )
+
+    def _apply_quants(self, repo_id: str, weights: list[GgufFileInfo], mmprojs: list[GgufFileInfo], default_gguf: str) -> None:
+        if not self._selected_item or self._selected_item.get("kind") != "hf" or self._selected_item["model"].repo_id != repo_id:
+            return
+        self._quants = weights
+        self._mmprojs = mmprojs
+        mm_note = f" · 检测到 {mmprojs[0].path}" if mmprojs else ""
+        self.query_one("#quants-box", Vertical).border_title = f"② 量化档位 ({len(weights)} 个{mm_note})"
+        self.query_one("#chk-mmproj", Checkbox).value = bool(mmprojs)
+
+        qtbl = self.query_one("#quants-table", DataTable)
+        qtbl.clear()
+        default_idx = 0
+        for idx, f in enumerate(weights):
+            if default_gguf and f.path == default_gguf:
+                default_idx = idx
+            qtbl.add_row(
+                f.quant_label,
+                f"{f.size_gb:.2f} GB",
+                f"~{f.estimated_vram_gb:.1f} GB",
+                f"${f.storage_usd_per_month:.2f}",
+                f.path,
+                key=str(idx),
+            )
+        if weights:
+            qtbl.move_cursor(row=default_idx)
+            self._selected_quant = weights[default_idx]
+        self._refresh_deploy_telemetry()
+
+    def _apply_quants_fallback(self, repo_id: str, default_gguf: str, reason: str) -> None:
+        if not self._selected_item or self._selected_item.get("kind") != "hf" or self._selected_item["model"].repo_id != repo_id:
+            return
+        self.query_one("#quants-box", Vertical).border_title = f"② 离线模式 ({default_gguf or '手动'})"
+        if default_gguf:
+            est = GgufFileInfo(default_gguf, 0, 16.0, "GGUF", False, False, 19.0, "rtx6000-48g", 1.55)
+            self._quants = [est]
+            self._selected_quant = est
+            qtbl = self.query_one("#quants-table", DataTable)
+            qtbl.clear()
+            qtbl.add_row("预设", "待拉取", "~19 GB", "-", default_gguf, key="0")
+        self._refresh_deploy_telemetry()
+
+    @on(DataTable.RowHighlighted, "#quants-table")
+    def _on_quant_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.row_key is None or not self._quants:
+            return
+        idx = int(str(event.row_key.value))
+        if 0 <= idx < len(self._quants):
+            self._selected_quant = self._quants[idx]
+            self._refresh_deploy_telemetry()
+
+    @on(RadioSet.Changed, "#gpu-radio")
+    def _on_gpu_changed(self, event: RadioSet.Changed) -> None:
+        if event.pressed and event.pressed.id:
+            self._selected_gpu = event.pressed.id.removeprefix("gpu-")
+            self._refresh_deploy_telemetry()
+
+    @on(Input.Changed, "#cap-input")
+    def _on_cap_changed(self) -> None:
+        self._refresh_deploy_telemetry()
+
+    @on(Checkbox.Changed, "#check-row Checkbox")
+    def _on_deploy_check_changed(self) -> None:
+        self._refresh_deploy_telemetry()
+
+    @on(Select.Changed, "#auth-select")
+    def _on_auth_changed(self) -> None:
+        self._refresh_deploy_telemetry()
+
+    def _current_weight_and_mmproj(self) -> tuple[float, float, str]:
+        if self._selected_quant is not None:
+            mm = self._mmprojs[0].size_gb if (self._mmprojs and self.query_one("#chk-mmproj", Checkbox).value) else 0.0
+            hint = self._selected_item["model"].repo_id if (self._selected_item and self._selected_item["kind"] == "hf") else ""
+            return max(1.0, self._selected_quant.size_gb), mm, hint
+        if self._selected_item and self._selected_item["kind"] == "image":
+            gb = float(self._selected_item.get("size_gb") or 16.0)
+            return max(1.0, gb - 2.6 if gb > 4.0 else gb), 0.0, str(self._selected_item.get("short_name", ""))
+        return 16.0, 0.0, ""
+
+    def _refresh_deploy_telemetry(self) -> None:
+        cfg = self.engine.load_config()
+        cap = _parse_pos_float(self.query_one("#cap-input", Input).value, cfg.default_max_hourly_usd)
+        zonal = self.query_one("#chk-zonal", Checkbox).value
+        auth_val = str(self.query_one("#auth-select", Select).value)
+        is_sidecar = auth_val == AuthMode.SIDECAR.value
+
+        preset = self.engine.get_preset(self._selected_gpu)
+        est = self.engine.estimate_cost(self._selected_gpu, max_instances=1, zonal_redundancy=zonal)
+        if is_sidecar:
+            est = apply_sidecar_overhead(est)
+
+        weight_gb, mm_gb, hint = self._current_weight_and_mmproj()
+        pred = predict_performance(
+            self._selected_gpu,
+            weight_gb=weight_gb,
+            mmproj_gb=mm_gb,
+            ctx_size=32768 if preset.vram_gb <= 24 else 65536,
+            n_parallel=2,
+            model_hint=hint,
+        )
+
+        mem_needed = preset.memory_gi + (0.5 if is_sidecar else 0.0)
+        over_budget = est.max_total_usd_per_hour > cap + 1e-9
+        over_quota = mem_needed > cfg.regional_memory_quota_gi + 1e-9
+
+        blocked = ""
+        if over_budget:
+            blocked = f"超出小时上限 (${est.max_total_usd_per_hour:.2f}/h > ${cap:.2f}/h)"
+        elif over_quota:
+            blocked = f"超出区域内存配额 ({mem_needed:.1f} GiB > {cfg.regional_memory_quota_gi} GiB)"
+        self._deploy_blocked_reason = blocked
+
+        card = self.query_one("#telemetry-card", Static)
+        card.set_class(bool(blocked) or pred.vram_fit == "oom", "over-budget")
+        deploy_btn = self.query_one("#btn-deploy", Button)
+        deploy_btn.disabled = bool(blocked) or (self._selected_item is None)
+
+        budget_line = (
+            f"[bold red]✕ {blocked}[/bold red]"
+            if blocked
+            else f"[bold green]✓ ${est.max_total_usd_per_hour:.2f}/h <= ${cap:.2f}/h (余量 ${cap - est.max_total_usd_per_hour:.2f}/h)[/bold green]"
+        )
+        vram_style = "green" if pred.vram_fit == "comfortable" else ("yellow" if pred.vram_fit == "tight" else "bold red")
+        vram_tag = "充裕" if pred.vram_fit == "comfortable" else ("偏紧" if pred.vram_fit == "tight" else "OOM!")
+        ar_monthly = max(0.0, weight_gb + mm_gb + 2.5 - 0.5) * 0.10
+
+        card.update(
+            "\n".join(
+                [
+                    f"[bold]预算守卫[/bold]  {budget_line}",
+                    f"[bold]生成速度[/bold]  [bold cyan]{pred.decode_tok_s_low:.0f}–{pred.decode_tok_s_high:.0f} tok/s[/bold cyan]  ·  Prefill ~{pred.prefill_tok_s_low:.0f}–{pred.prefill_tok_s_high:.0f}",
+                    f"[bold]显存预测[/bold]  [{vram_style}]{pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f} GiB [{_vram_bar(pred.vram_ratio)}] {vram_tag}[/{vram_style}]",
+                    f"[bold]冷启加载[/bold]  ~{pred.cold_load_sec:.0f}s (唤醒 ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s)  ·  AR ~${ar_monthly:.2f}/月",
+                ]
+            )
+        )
+
+    @on(Button.Pressed, "#btn-dry-run")
+    def _on_dry_run_btn(self) -> None:
+        self._trigger_deploy(dry_run=True)
+
+    @on(Button.Pressed, "#btn-deploy")
+    def _on_deploy_btn(self) -> None:
+        self._trigger_deploy(dry_run=False)
+
+    def _trigger_deploy(self, *, dry_run: bool) -> None:
+        if self._selected_item is None:
+            self._log("[yellow]请先在左侧选定一个模型或镜像。[/yellow]")
+            return
+        if self._deploy_blocked_reason:
+            self._log(f"[red]⛔ 已拦截: {escape_markup(self._deploy_blocked_reason)}[/red]")
+            return
+        name = _sanitize_name(self.query_one("#name-input", Input).value or "gpu-model")
+        cfg = self.engine.load_config()
+        cap = _parse_pos_float(self.query_one("#cap-input", Input).value, cfg.default_max_hourly_usd)
+        zonal = self.query_one("#chk-zonal", Checkbox).value
+        clean_gcs = self.query_one("#chk-clean-gcs", Checkbox).value
+        use_mmproj = self.query_one("#chk-mmproj", Checkbox).value and bool(self._mmprojs)
+        auth_mode = AuthMode(str(self.query_one("#auth-select", Select).value))
+        reasoning = str(self.query_one("#reason-select", Select).value)
+
+        build_req: BuildRequest | None = None
+        if self._selected_item["kind"] == "hf":
+            if self._selected_quant is None:
+                self._log("[yellow]请等待量化文件列表加载完成。[/yellow]")
+                return
+            m: CatalogModel = self._selected_item["model"]
+            tag = _sanitize_name(self._selected_quant.quant_label)
+            mm_file = self._mmprojs[0].path if use_mmproj else None
+            build_req = BuildRequest(
+                name=name,
+                hf_repo=m.repo_id,
+                gguf_file=self._selected_quant.path,
+                mmproj_file=mm_file,
+                tag=tag,
+                cleanup_gcs=clean_gcs,
+                dry_run=dry_run,
+            )
+            image_uri = f"{name}:{tag}"
+            mmproj_path = "/models/mmproj.gguf" if mm_file else ""
+            model_path = "/models/model.gguf"
+        else:
+            image_uri = str(self._selected_item["image"])
+            mmproj_path = ""
+            model_path = ""
+
+        preset = self.engine.get_preset(self._selected_gpu)
+        deploy_req = DeployRequest(
+            name=name,
+            image=image_uri,
+            preset_id=self._selected_gpu,
+            budget=HourlyBudgetPolicy(max_hourly_usd=cap, auto_sleep_minutes=30, disable_zonal_redundancy=not zonal),
+            runner=RunnerType.LLAMA_CPP,
+            auth_mode=auth_mode,
+            model_alias=name,
+            model_path=model_path,
+            mmproj_path=mmproj_path,
+            ctx_size=32768 if preset.vram_gb <= 24 else 65536,
+            reasoning_effort=reasoning,
+            run_hooks=True,
+            dry_run=dry_run,
+        )
+        self.query_one("#main-tabs", TabbedContent).active = "tab-services"
+        self._bg_execute_deploy(build_req, deploy_req)
+
+    @work(thread=True)
+    def _bg_execute_deploy(self, build_req: BuildRequest | None, deploy_req: DeployRequest) -> None:
+        tag = "DRY-RUN" if deploy_req.dry_run else "LIVE"
+        self.call_from_thread(self._log, f"[cyan]🚀 [{tag}] 开始处理 {escape_markup(deploy_req.name)} ({deploy_req.preset_id})...[/cyan]")
+        try:
+            if build_req is not None:
+                b_res = self.engine.build_image(
+                    build_req,
+                    on_progress=lambda m: self.call_from_thread(self._log, f"[dim]▸ {escape_markup(m)}[/dim]"),
+                )
+                self.call_from_thread(self._log, f"[green]✓ Build ({b_res.status}): {escape_markup(b_res.image_uri)}[/green]")
+                if b_res.status not in {"SUCCESS", "DRY_RUN"}:
+                    return
+                deploy_req.image = b_res.image_uri
+            d_res = self.engine.deploy(
+                deploy_req,
+                on_progress=lambda m: self.call_from_thread(self._log, f"[dim]▸ {escape_markup(m)}[/dim]"),
+            )
+            if deploy_req.dry_run:
+                self.call_from_thread(self._log, f"[yellow]👁️ Dry-Run 校验通过 (${d_res.cost.max_total_usd_per_hour:.2f}/h <= ${deploy_req.budget.max_hourly_usd:.2f}/h)，已生成脱敏 YAML。[/yellow]")
+            else:
+                self.call_from_thread(self._log, f"[bold green]✅ 部署上线: {escape_markup(d_res.record.url)}[/bold green]")
+        except Exception as exc:
+            self.call_from_thread(self._log, f"[red]✗ 部署失败: {escape_markup(redact_text(str(exc)))}[/red]")
+        self.call_from_thread(self._reload_services_table, refresh_live=False)
+
+    # -----------------------------------------------------------------------
+    # Tab 3: Budget & Performance Comparison Matrix
+    # -----------------------------------------------------------------------
+
+    @on(Select.Changed, "#matrix-model-select")
+    @on(Input.Changed, "#matrix-cap-input")
+    @on(Checkbox.Changed, "#matrix-zonal")
+    def _on_matrix_controls_changed(self) -> None:
+        self._refresh_matrix()
+
+    def _refresh_matrix(self) -> None:
+        cfg = self.engine.load_config()
+        idx_val = self.query_one("#matrix-model-select", Select).value
+        idx = int(idx_val) if isinstance(idx_val, int) else 3
+        _, (weight_gb, mm_gb, ctx, hint) = _MATRIX_SCENARIOS[idx]
+        cap = _parse_pos_float(self.query_one("#matrix-cap-input", Input).value, cfg.default_max_hourly_usd)
+        zonal = self.query_one("#matrix-zonal", Checkbox).value
+
+        tbl = self.query_one("#matrix-table", DataTable)
+        tbl.clear()
+        for preset in self.engine.list_presets():
+            est = self.engine.estimate_cost(preset.id, max_instances=1, zonal_redundancy=zonal)
+            pred: PerformancePrediction = predict_performance(
+                preset.id,
+                weight_gb=weight_gb,
+                mmproj_gb=mm_gb,
+                ctx_size=ctx,
+                n_parallel=2,
+                model_hint=hint,
+            )
+            budget_str = "✓ 预算内" if est.max_total_usd_per_hour <= cap + 1e-9 else f"✕ 超 +${est.max_total_usd_per_hour - cap:.2f}"
+            if preset.memory_gi > cfg.regional_memory_quota_gi:
+                budget_str += " (超配额)"
+            fit_icon = {"comfortable": "✓", "tight": "!", "oom": "✕OOM"}[pred.vram_fit]
+            tbl.add_row(
+                preset.id,
+                f"{preset.vram_gb}GB / {preset.cpu}C {preset.memory_gi}G",
+                f"${est.max_total_usd_per_hour:.2f}/h (¥{est.max_total_usd_per_hour * USD_TO_CNY:.1f})",
+                budget_str,
+                f"{fit_icon} {pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f}G",
+                f"{pred.decode_tok_s_low:.0f}–{pred.decode_tok_s_high:.0f} tok/s",
+                f"{pred.prefill_tok_s_low:.0f}–{pred.prefill_tok_s_high:.0f} tok/s",
+                f"~{pred.cold_load_sec:.0f}s (唤醒 ~{pred.auto_wake_sec_low:.0f}s)",
+            )
+        self.query_one("#matrix-notes", Static).update(
+            "[bold cyan]▸ 校准模型说明 (us-central1 实机基准 · 误差 ±15%)[/bold cyan]\n"
+            "  • [bold]显存带宽模型[/bold]: L4 (300 GB/s · 有效 ~230 GB/s) · 0.5x RTX Pro 6000 (~799 GB/s · 有效 ~735 GB/s) · 1x RTX Pro 6000 (1,597 GB/s · 有效 ~1,410 GB/s)\n"
+            "  • [bold]实机锚点验证[/bold]: Gemma-3-4B Q6_K -> 实测 168.4 tok/s & 5.2s 冷启 | Qwen3.8-27B Q6_K_XL -> 实测 29.4 tok/s、2,027 tok/s 12K prefill、26.7s 冷启、28.0 GiB 显存\n"
+            "  • [bold]MoE 架构识别[/bold]: 自动识别如 30B-A3B 等稀疏模型——显存需装载全部权重，吐字速度按活跃专家参数量加速估算\n"
+            "  • [bold]命令行直查[/bold]: 也可在脚本中运行 [dim]crgpu predict --size-gb 24.8 --mmproj-gb 0.93 --ctx-size 65536 --max-hourly 2.0 --json[/dim]"
+        )

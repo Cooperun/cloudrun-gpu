@@ -104,10 +104,37 @@ def test_deploy_gates_before_credentials_or_cloud_calls(setup):
     assert gcloud.mock_calls == keychain.mock_calls == []
 
 
-def test_deploy_persists_reference_and_registers_after_cloud_replace(setup, tmp_path):
+def test_deploy_is_vendor_neutral_by_default_and_triggers_lifecycle_hooks(setup, tmp_path):
     engine, gcloud, keychain, new_api, resman, *_ = setup
     keychain.get.return_value = None
+    hooks_seen = []
+
+    def fake_hook(cmd, *, event, record):
+        hooks_seen.append((cmd, event, record.name, record.url))
+        return True
+
+    engine._hooks.run = fake_hook
+    engine.save_config(
+        replace(
+            engine.config,
+            post_deploy_hook="./notify.sh",
+            post_sleep_hook="./notify-sleep.sh",
+        )
+    )
     result = engine.deploy(request())
+    assert result.deployed and not result.new_api_registered and not result.resman_synced
+    new_api.upsert_channel.assert_not_called()
+    resman.sync_new_api.assert_not_called()
+    assert hooks_seen == [("./notify.sh", "deploy", "demo", CLOUD_URL)]
+    engine.sleep("demo")
+    assert hooks_seen[-1][:3] == ("./notify-sleep.sh", "sleep", "demo")
+
+
+def test_deploy_persists_reference_and_registers_when_optional_adapters_enabled(setup, tmp_path):
+    engine, gcloud, keychain, new_api, resman, *_ = setup
+    engine.save_config(replace(engine.config, gateway_type="new-api", new_api_url="http://127.0.0.1:3000", resman_project_dir=str(tmp_path)))
+    keychain.get.return_value = None
+    result = engine.deploy(request(register_new_api=True, sync_resman=True))
     ref = service_key_ref("demo")
     keychain.set.assert_called_once_with(ref, MOCK_KEY)
     record, manifest = gcloud.replace_service.call_args.args
@@ -137,12 +164,13 @@ def test_plaintext_keys_rejected_before_deploy(setup, tmp_path):
     assert not (tmp_path / "services.json").exists() and gcloud.mock_calls == []
 
 
-def test_deploy_integration_failure_keeps_service_managed(setup):
+def test_deploy_integration_failure_keeps_service_managed(setup, tmp_path):
     engine, gcloud, _, new_api, resman, *_ = setup
+    engine.save_config(replace(engine.config, gateway_type="new-api", new_api_url="http://127.0.0.1:3000", resman_project_dir=str(tmp_path)))
     gcloud.get_image_size_gb.side_effect = GcloudError("oops")
     new_api.upsert_channel.side_effect = CrGpuError(MOCK_KEY)
     resman.sync_new_api.return_value = False
-    result = engine.deploy(request())
+    result = engine.deploy(request(register_new_api=True, sync_resman=True))
     assert result.deployed and not result.new_api_registered and not result.resman_synced
     assert len(result.warnings) == 3 and all(MOCK_KEY not in warning for warning in result.warnings)
     assert engine.get_service("demo").state == RuntimeState.RUNNING
@@ -216,8 +244,8 @@ def test_adopt_rejects_missing_remote(setup):
 
 def test_sleep_retains_image_key_and_wake_recreates_and_polls(setup):
     engine, gcloud, keychain, new_api, _, now, http, options = setup
-    engine.save_config(replace(engine.config, proxy_url="http://proxy:7890"))
-    deployed = engine.deploy(request())
+    engine.save_config(replace(engine.config, proxy_url="http://proxy:7890", gateway_type="new-api", new_api_url="http://127.0.0.1:3000"))
+    deployed = engine.deploy(request(register_new_api=True))
     ref, image = deployed.record.secret_ref, deployed.record.image
     sleep = engine.sleep("demo", disable_new_api_channel=True)
     assert sleep.was_active and sleep.service_deleted and sleep.new_api_channel_disabled
@@ -241,7 +269,7 @@ def test_sleep_retains_image_key_and_wake_recreates_and_polls(setup):
 
 def test_wake_uses_existing_service_and_preserves_session_start(setup):
     engine, gcloud, _, new_api, _, now, http, _ = setup
-    original = engine.deploy(request()).record.last_woken_at
+    original = engine.deploy(request(register_new_api=True)).record.last_woken_at
     now[0] += 300
     http.side_effect = [httpx.Response(200)]
     result = engine.wake("demo")
@@ -264,7 +292,7 @@ def test_cancelled_wake_after_remote_deletion_keeps_watchdog_anchor(setup):
 
 def test_sleep_during_health_polling_leaves_service_sleeping(setup):
     engine, _, _, new_api, _, _, http, _ = setup
-    engine.deploy(request())
+    engine.deploy(request(register_new_api=True))
 
     def handle(req):
         engine.sleep("demo", disable_new_api_channel=True)
@@ -281,7 +309,7 @@ def test_guard_warns_and_sleeps_at_the_cap(setup):
     engine, gcloud, _, new_api, *_ = setup
     cost = engine.estimate_cost("l4-24g")
     cap = cost.max_total_usd_per_hour * 1.25
-    engine.deploy(request(budget=HourlyBudgetPolicy(cap, auto_sleep_minutes=0)))
+    engine.deploy(request(budget=HourlyBudgetPolicy(cap, auto_sleep_minutes=0), register_new_api=True))
     [warning] = engine.guard_once(now_ts=EPOCH + 3600)
     assert warning.action == "warn" and warning.ratio == pytest.approx(0.8)
     gcloud.delete_service.assert_not_called()
@@ -315,19 +343,14 @@ def test_gateway_headers_prefer_keychain_over_configured_file(setup, tmp_path):
     keychain.get.assert_called_once_with(GATEWAY_TOKEN_REF)
 
 
-def test_gateway_headers_fall_back_to_existing_default_file(setup, tmp_path, monkeypatch):
+def test_gateway_headers_fall_back_to_configured_file(setup, tmp_path):
     engine, _, keychain, *_ = setup
     keychain.get.return_value = None
-    default_path = GlobalConfig().new_api_gateway_env
-    assert engine.config.new_api_gateway_env == default_path
     gateway_env = tmp_path / "gateway.env"
     gateway_env.write_text("export PERSONAL_NEWAPI_KEY='local-test-key'\n")
-    monkeypatch.setattr("crgpu.engine.Path", lambda path: gateway_env if path == default_path else Path(path))
-    read_token = Mock(side_effect=lambda _: read_gateway_token(str(gateway_env)))
-    monkeypatch.setattr("crgpu.engine.read_gateway_token", read_token)
+    engine.config.new_api_gateway_env = str(gateway_env)
     assert engine._gateway_headers() == {"Authorization": "Bearer local-test-key"}
     keychain.get.assert_called_once_with(GATEWAY_TOKEN_REF)
-    read_token.assert_called_once_with(default_path)
     gateway_env.unlink()
     with pytest.raises(AuthError, match="no gateway token file was found"):
         engine._gateway_headers()
@@ -354,6 +377,8 @@ def test_build_dry_run_and_staged_cleanup(setup):
 @pytest.mark.parametrize("via_new_api", [False, True])
 def test_test_service_walks_openai_endpoints_and_redacts_reply(setup, via_new_api):
     engine, _, keychain, _, _, _, http, options = setup
+    if via_new_api:
+        engine.save_config(replace(engine.config, gateway_type="new-api", new_api_url="http://127.0.0.1:3000"))
     engine.deploy(request(model_alias="qwen-local"))
     gateway_key = "fake-gateway-key"
     keychain.get.side_effect = lambda ref: gateway_key if ref == GATEWAY_TOKEN_REF else MOCK_KEY
