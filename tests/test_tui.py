@@ -303,11 +303,32 @@ def test_tui_services_multiselect_sleep_and_deploy_studio_telemetry():
             assert app.is_running
             assert app.query_one("#models-table", DataTable).row_count == 1
 
-            # Trigger Dry-Run -> invokes engine build & deploy in dry_run=True mode
+            # Trigger Dry-Run -> invokes engine build & deploy in dry_run=True mode AND stays on tab-services (no bounce-back!)
             await pilot.click("#btn-dry-run")
-            await pilot.pause(0.2)
+            await pilot.pause(0.25)
+            assert app.query_one("#main-tabs", TabbedContent).active == "tab-services"
             assert len(engine.build_calls) == 1 and engine.build_calls[0].dry_run is True
             assert len(engine.deploy_calls) == 1 and engine.deploy_calls[0].dry_run is True
+
+            # Switch back to Tab 2 and test Live Deploy confirmation modal (cancel -> ok)
+            await pilot.press("2")
+            await pilot.pause(0.15)
+            await pilot.click("#btn-deploy")
+            await pilot.pause(0.15)
+            # Modal is open; no live build submitted yet
+            assert len(engine.build_calls) == 1
+            await pilot.click("#btn-confirm-cancel")
+            await pilot.pause(0.15)
+            assert len(engine.build_calls) == 1
+
+            # Confirm live deploy -> submits build & deploy and switches cleanly to tab-services
+            await pilot.click("#btn-deploy")
+            await pilot.pause(0.15)
+            await pilot.click("#btn-confirm-ok")
+            await pilot.pause(0.25)
+            assert app.query_one("#main-tabs", TabbedContent).active == "tab-services"
+            assert len(engine.build_calls) == 2 and engine.build_calls[1].dry_run is False
+            assert len(engine.deploy_calls) == 2 and engine.deploy_calls[1].dry_run is False
 
             # Switch to Tab 3: Budget & Perf Matrix
             await pilot.press("3")

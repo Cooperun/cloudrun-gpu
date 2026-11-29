@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,6 +24,7 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
     Checkbox,
@@ -108,6 +111,40 @@ def _vram_bar(ratio: float, width: int = 12) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
+class ConfirmDeployScreen(ModalScreen[bool]):
+    """Confirmation dialog before triggering a real Cloud Build / Cloud Run deployment."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "取消"),
+    ]
+
+    def __init__(self, summary_markup: str) -> None:
+        super().__init__()
+        self._summary = summary_markup
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm-dialog") as dlg:
+            dlg.border_title = "确认提交云端构建与部署"
+            yield Static(self._summary, id="confirm-body")
+            with Horizontal(id="confirm-actions"):
+                yield Button("取消", id="btn-confirm-cancel", compact=True)
+                yield Button("确认构建并部署", id="btn-confirm-ok", variant="success", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#btn-confirm-ok", Button).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#btn-confirm-cancel")
+    def _on_cancel(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#btn-confirm-ok")
+    def _on_ok(self) -> None:
+        self.dismiss(True)
+
+
 class CrGpuApp(App[None]):
     """Full-screen keyboard-driven Textual TUI for Cloud Run GPU lifecycle & performance studio."""
 
@@ -148,6 +185,7 @@ class CrGpuApp(App[None]):
         self._selected_quant: GgufFileInfo | None = None
         self._selected_gpu: str = "rtx6000-48g"
         self._deploy_blocked_reason: str = ""
+        self._deploy_in_progress: bool = False
 
     def compose(self) -> ComposeResult:
         cfg = self.engine.load_config()
@@ -169,9 +207,6 @@ class CrGpuApp(App[None]):
                             yield Button("Test", id="btn-test", variant="primary", compact=True)
                             yield Button("Guard", id="btn-guard", compact=True)
                             yield Button("Refresh", id="btn-refresh", compact=True)
-                log = RichLog(id="activity-log", highlight=True, markup=True)
-                log.border_title = "实时操作日志 (异步执行，不卡界面)"
-                yield log
 
             # ==================== TAB 2: DEPLOY STUDIO ====================
             with TabPane("2 · Deploy Studio", id="tab-deploy"):
@@ -202,9 +237,9 @@ class CrGpuApp(App[None]):
                         dright.border_title = "3. 选卡 · 限预算 · 实时性能预测"
                         yield Label("GPU 卡型预设：", classes="field-label")
                         with RadioSet(id="gpu-radio"):
-                            yield RadioButton("l4-24g       · L4 24GB ($1.05/h)", id="gpu-l4-24g")
-                            yield RadioButton("rtx6000-48g  · RTX Pro 6000 48GB ($1.59/h)", id="gpu-rtx6000-48g", value=True)
-                            yield RadioButton("rtx6000-96g  · RTX Pro 6000 96GB ($3.19/h)", id="gpu-rtx6000-96g")
+                            yield RadioButton("l4-24g      · L4 24GB ($1.05/h)", id="gpu-l4-24g")
+                            yield RadioButton("rtx6000-48g · RTX6000 48GB ($1.59/h)", id="gpu-rtx6000-48g", value=True)
+                            yield RadioButton("rtx6000-96g · RTX6000 96GB ($3.19/h)", id="gpu-rtx6000-96g")
 
                         yield Label("小时上限 (USD/h) & 服务名：", classes="field-label")
                         with Horizontal(id="cap-row"):
@@ -262,6 +297,9 @@ class CrGpuApp(App[None]):
                     yield Checkbox("区域冗余 (+36%)", value=False, compact=True, id="matrix-zonal")
                 yield DataTable(id="matrix-table", cursor_type="row")
                 yield Static("", id="matrix-notes")
+        log = RichLog(id="activity-log", highlight=True, markup=True)
+        log.border_title = "实时任务与操作日志 (全局可见 · 异步执行)"
+        yield log
         yield Footer()
 
     def on_mount(self) -> None:
@@ -306,8 +344,23 @@ class CrGpuApp(App[None]):
     # -----------------------------------------------------------------------
 
     def action_switch_tab(self, tab_id: str) -> None:
-        self.query_one("#main-tabs", TabbedContent).active = tab_id
+        self._switch_to_tab_safe(tab_id)
+
+    def _switch_to_tab_safe(self, tab_id: str) -> None:
+        """Switch tab cleanly even from inside a Button.Pressed click handler.
+
+        Textual queues a `TabPane.Focused` message when a button inside a pane is clicked;
+        re-asserting the active tab and shifting focus after refresh prevents bounce-back.
+        """
+        tabs = self.query_one("#main-tabs", TabbedContent)
+        tabs.active = tab_id
         self._focus_tab_primary_widget(tab_id)
+
+        def _finalize() -> None:
+            tabs.active = tab_id
+            self._focus_tab_primary_widget(tab_id)
+
+        self.call_after_refresh(_finalize)
 
     def action_focus_search(self) -> None:
         self.query_one("#main-tabs", TabbedContent).active = "tab-deploy"
@@ -788,7 +841,10 @@ class CrGpuApp(App[None]):
         card = self.query_one("#telemetry-card", Static)
         card.set_class(bool(blocked) or pred.vram_fit == "oom", "over-budget")
         deploy_btn = self.query_one("#btn-deploy", Button)
-        deploy_btn.disabled = bool(blocked) or (self._selected_item is None)
+        dry_btn = self.query_one("#btn-dry-run", Button)
+        deploy_btn.disabled = self._deploy_in_progress or bool(blocked) or (self._selected_item is None)
+        dry_btn.disabled = self._deploy_in_progress or bool(blocked) or (self._selected_item is None)
+        deploy_btn.label = "⏳ 构建部署中..." if self._deploy_in_progress else "构建并部署"
 
         budget_line = (
             f"[bold red]✕ {blocked}[/bold red]"
@@ -819,11 +875,17 @@ class CrGpuApp(App[None]):
         self._trigger_deploy(dry_run=False)
 
     def _trigger_deploy(self, *, dry_run: bool) -> None:
+        if self._deploy_in_progress:
+            self.notify("已有构建/部署任务正在后台执行，请查看下方日志。", severity="warning")
+            self._log("[yellow]⏳ 已有构建/部署任务正在运行中，已忽略重复点击。[/yellow]")
+            return
         if self._selected_item is None:
+            self.notify("请先在左侧选定一个模型或镜像。", severity="warning")
             self._log("[yellow]请先在左侧选定一个模型或镜像。[/yellow]")
             return
         if self._deploy_blocked_reason:
-            self._log(f"[red]⛔ 已拦截: {escape_markup(self._deploy_blocked_reason)}[/red]")
+            self.notify(f"已拦截: {self._deploy_blocked_reason}", severity="error")
+            self._log(f"[red]✕ 已拦截: {escape_markup(self._deploy_blocked_reason)}[/red]")
             return
         name = _sanitize_name(self.query_one("#name-input", Input).value or "gpu-model")
         cfg = self.engine.load_config()
@@ -837,6 +899,7 @@ class CrGpuApp(App[None]):
         build_req: BuildRequest | None = None
         if self._selected_item["kind"] == "hf":
             if self._selected_quant is None:
+                self.notify("量化文件仍在解析中，请稍候 1 秒后再点。", severity="warning")
                 self._log("[yellow]请等待量化文件列表加载完成。[/yellow]")
                 return
             m: CatalogModel = self._selected_item["model"]
@@ -860,6 +923,10 @@ class CrGpuApp(App[None]):
             model_path = ""
 
         preset = self.engine.get_preset(self._selected_gpu)
+        est = self.engine.estimate_cost(self._selected_gpu, max_instances=1, zonal_redundancy=zonal)
+        if auth_mode == AuthMode.SIDECAR:
+            est = apply_sidecar_overhead(est)
+
         deploy_req = DeployRequest(
             name=name,
             image=image_uri,
@@ -875,34 +942,104 @@ class CrGpuApp(App[None]):
             run_hooks=True,
             dry_run=dry_run,
         )
-        self.query_one("#main-tabs", TabbedContent).active = "tab-services"
+
+        if dry_run:
+            self._start_deploy_job(build_req, deploy_req)
+            return
+
+        source_desc = (
+            f"{build_req.hf_repo}\n  文件: {build_req.gguf_file}"
+            + (f" + {build_req.mmproj_file}" if build_req.mmproj_file else "")
+            if build_req is not None
+            else image_uri
+        )
+        summary = (
+            f"[bold cyan]服务名称[/bold cyan]: {escape_markup(name)}\n"
+            f"[bold cyan]模型来源[/bold cyan]: {escape_markup(source_desc)}\n"
+            f"[bold cyan]GPU 卡型[/bold cyan]: {preset.id} ({preset.vram_gb}GB VRAM · {preset.cpu}C {preset.memory_gi}GiB)\n"
+            f"[bold cyan]计费上限[/bold cyan]: [bold green]${est.max_total_usd_per_hour:.2f}/h <= ${cap:.2f}/h[/bold green] (自动休眠 30m)\n"
+            f"[bold cyan]鉴权模式[/bold cyan]: {auth_mode.value}  ·  思考档位: {reasoning or '默认'}\n\n"
+            "[dim]确认后将提交云端 Cloud Build + Cloud Run 部署，下方日志区实时显示耗时与进度。[/dim]"
+        )
+
+        def _on_confirmed(confirmed: bool | None) -> None:
+            if confirmed:
+                self._start_deploy_job(build_req, deploy_req)
+            else:
+                self._log("[dim]已取消本次构建与部署。[/dim]")
+
+        self.push_screen(ConfirmDeployScreen(summary), _on_confirmed)
+
+    def _start_deploy_job(self, build_req: BuildRequest | None, deploy_req: DeployRequest) -> None:
+        self._deploy_in_progress = True
+        self._refresh_deploy_telemetry()
+        tag = "DRY-RUN" if deploy_req.dry_run else "云端构建部署"
+        self.notify(f"已启动 [{tag}]: {deploy_req.name} ({deploy_req.preset_id})", timeout=4)
+        self._switch_to_tab_safe("tab-services")
         self._bg_execute_deploy(build_req, deploy_req)
+
+    def _finish_deploy_job(self) -> None:
+        self._deploy_in_progress = False
+        self._refresh_deploy_telemetry()
+        self._reload_services_table(refresh_live=False)
 
     @work(thread=True)
     def _bg_execute_deploy(self, build_req: BuildRequest | None, deploy_req: DeployRequest) -> None:
         tag = "DRY-RUN" if deploy_req.dry_run else "LIVE"
+        started = time.monotonic()
+        stop_hb = threading.Event()
+        stage = ["初始化"]
+
+        def _heartbeat() -> None:
+            while not stop_hb.wait(15.0):
+                elapsed = int(time.monotonic() - started)
+                mins, secs = divmod(elapsed, 60)
+                self.call_from_thread(
+                    self._log,
+                    f"[dim]⏱ [{mins:02d}:{secs:02d}] 仍在执行「{escape_markup(stage[0])}」({escape_markup(deploy_req.name)})...[/dim]",
+                )
+
+        hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+        if not deploy_req.dry_run:
+            hb_thread.start()
+
         self.call_from_thread(self._log, f"[cyan]🚀 [{tag}] 开始处理 {escape_markup(deploy_req.name)} ({deploy_req.preset_id})...[/cyan]")
         try:
             if build_req is not None:
+                stage[0] = "Cloud Build Zstd 构建（首次通常 3-12 分钟）"
                 b_res = self.engine.build_image(
                     build_req,
                     on_progress=lambda m: self.call_from_thread(self._log, f"[dim]▸ {escape_markup(m)}[/dim]"),
                 )
-                self.call_from_thread(self._log, f"[green]✓ Build ({b_res.status}): {escape_markup(b_res.image_uri)}[/green]")
+                self.call_from_thread(
+                    self._log,
+                    f"[green]✓ Build ({b_res.status}): {escape_markup(b_res.image_uri)}"
+                    + (f" · {b_res.duration_seconds:.0f}s" if b_res.duration_seconds else "")
+                    + "[/green]",
+                )
                 if b_res.status not in {"SUCCESS", "DRY_RUN"}:
+                    self.call_from_thread(self.notify, f"Cloud Build 失败 ({b_res.status})", severity="error")
                     return
                 deploy_req.image = b_res.image_uri
+            stage[0] = "Cloud Run GPU 部署与上线"
             d_res = self.engine.deploy(
                 deploy_req,
                 on_progress=lambda m: self.call_from_thread(self._log, f"[dim]▸ {escape_markup(m)}[/dim]"),
             )
             if deploy_req.dry_run:
-                self.call_from_thread(self._log, f"[yellow]👁️ Dry-Run 校验通过 (${d_res.cost.max_total_usd_per_hour:.2f}/h <= ${deploy_req.budget.max_hourly_usd:.2f}/h)，已生成脱敏 YAML。[/yellow]")
+                self.call_from_thread(self._log, f"[yellow]✓ Dry-Run 校验通过 (${d_res.cost.max_total_usd_per_hour:.2f}/h <= ${deploy_req.budget.max_hourly_usd:.2f}/h)，已生成脱敏 YAML。[/yellow]")
+                self.call_from_thread(self.notify, f"Dry-Run 校验通过: {deploy_req.name}", timeout=4)
             else:
-                self.call_from_thread(self._log, f"[bold green]✅ 部署上线: {escape_markup(d_res.record.url)}[/bold green]")
+                total_s = int(time.monotonic() - started)
+                self.call_from_thread(self._log, f"[bold green]✓ 部署上线 ({total_s}s): {escape_markup(d_res.record.url)}[/bold green]")
+                self.call_from_thread(self.notify, f"部署成功: {deploy_req.name}", timeout=6)
         except Exception as exc:
-            self.call_from_thread(self._log, f"[red]✗ 部署失败: {escape_markup(redact_text(str(exc)))}[/red]")
-        self.call_from_thread(self._reload_services_table, refresh_live=False)
+            err = redact_text(str(exc))
+            self.call_from_thread(self._log, f"[red]✗ 部署失败: {escape_markup(err)}[/red]")
+            self.call_from_thread(self.notify, f"部署失败: {err[:80]}", severity="error", timeout=6)
+        finally:
+            stop_hb.set()
+            self.call_from_thread(self._finish_deploy_job)
 
     # -----------------------------------------------------------------------
     # Tab 3: Budget & Performance Comparison Matrix
