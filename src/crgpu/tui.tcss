@@ -233,6 +233,51 @@ GatedAgreeScreen {
     margin-left: 1;
 }
 
+/* GCP Cloud Quotas Request Modal */
+QuotaRequestScreen {
+    align: center middle;
+    background: rgba(2, 6, 23, 0.75);
+}
+
+#quota-req-dialog {
+    width: 82;
+    height: auto;
+    background: #1e293b;
+    border: round #f59e0b;
+    border-title-color: #fbbf24;
+    border-title-style: bold;
+    padding: 1 2;
+}
+
+#quota-req-body {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#quota-req-inputs {
+    height: 3;
+    layout: horizontal;
+    margin-bottom: 1;
+}
+
+#quota-value-input {
+    width: 18;
+    margin-right: 1;
+}
+
+#quota-reason-input {
+    width: 1fr;
+}
+
+#quota-req-actions {
+    height: auto;
+    align: right middle;
+}
+
+#quota-req-actions Button {
+    margin-left: 1;
+}
+
 /* Deploy Studio Two-Column Workspace */
 #deploy-split {
     height: 1fr;

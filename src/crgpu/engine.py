@@ -34,6 +34,129 @@ from .models import LocalStore, safe_env_entry, service_to_dict, validate_servic
 from .perf import PerformancePrediction, predict_performance as _predict_performance
 
 
+CLOUD_QUOTAS_BASE = "https://cloudquotas.googleapis.com/v1"
+
+QUOTA_SPECS: dict[str, dict[str, Any]] = {
+    "l4-nonzonal": {
+        "key": "l4-nonzonal",
+        "target": "l4-24g",
+        "zonal": False,
+        "quota_id": "NvidiaL4GpuAllocNoZonalRedundancyPerProjectRegion",
+        "metric": "run.googleapis.com/nvidia_l4_gpu_allocation_no_zonal_redundancy",
+        "label": "NVIDIA L4 GPU (非冗余 · $1.05/h)",
+        "unit_label": "张 GPU",
+        "scale": 1,
+        "default_request": 3.0,
+        "pref_slug": "l4-nonzonal",
+    },
+    "l4-zonal": {
+        "key": "l4-zonal",
+        "target": "l4-24g",
+        "zonal": True,
+        "quota_id": "NvidiaL4GpuAllocPerProjectRegion",
+        "metric": "run.googleapis.com/nvidia_l4_gpu_allocation",
+        "label": "NVIDIA L4 GPU (区域冗余)",
+        "unit_label": "张 GPU",
+        "scale": 1,
+        "default_request": 3.0,
+        "pref_slug": "l4-zonal",
+    },
+    "rtx6000-nonzonal": {
+        "key": "rtx6000-nonzonal",
+        "target": "rtx6000-48g",
+        "zonal": False,
+        "quota_id": "NvidiaRtxPro6000GpuAllocNoZonalRedundancyPerProjectRegion",
+        "metric": "run.googleapis.com/nvidia_rtx_pro_6000_gpu_allocation_no_zonal_redundancy",
+        "label": "NVIDIA RTX Pro 6000 GPU (非冗余 · 0.5/1.0卡)",
+        "unit_label": "张整卡 GPU",
+        "scale": 1000,
+        "default_request": 2.0,
+        "pref_slug": "rtx6000-nonzonal",
+    },
+    "rtx6000-zonal": {
+        "key": "rtx6000-zonal",
+        "target": "rtx6000-48g",
+        "zonal": True,
+        "quota_id": "NvidiaRtxPro6000GpuAllocPerProjectRegion",
+        "metric": "run.googleapis.com/nvidia_rtx_pro_6000_gpu_allocation",
+        "label": "NVIDIA RTX Pro 6000 GPU (区域冗余)",
+        "unit_label": "张整卡 GPU",
+        "scale": 1000,
+        "default_request": 2.0,
+        "pref_slug": "rtx6000-zonal",
+    },
+    "memory": {
+        "key": "memory",
+        "target": "memory",
+        "zonal": False,
+        "quota_id": "MemAllocPerProjectRegion",
+        "metric": "run.googleapis.com/mem_allocation",
+        "label": "Cloud Run 区域总内存 (影响并发与切卡冷却)",
+        "unit_label": "GiB",
+        "scale": 1024**3,
+        "default_request": 80.0,
+        "pref_slug": "memory",
+    },
+}
+
+
+def resolve_quota_spec(target: str, *, zonal: bool = False) -> dict[str, Any]:
+    """Resolve a user-friendly quota target (`l4-24g`, `rtx6000-48g`, `memory`, etc.) to its GCP Cloud Quotas spec."""
+    norm = (target or "").strip().lower()
+    if norm in QUOTA_SPECS:
+        return dict(QUOTA_SPECS[norm])
+    if norm in {"l4", "l4-24g", "nvidia-l4"}:
+        return dict(QUOTA_SPECS["l4-zonal" if zonal else "l4-nonzonal"])
+    if norm in {"rtx6000", "rtx6000-48g", "rtx6000-96g", "nvidia-rtx-pro-6000"}:
+        return dict(QUOTA_SPECS["rtx6000-zonal" if zonal else "rtx6000-nonzonal"])
+    if norm in {"memory", "mem", "ram", "mem-allocation"}:
+        return dict(QUOTA_SPECS["memory"])
+    raise CrGpuError(
+        f"不支持的配额目标 `{target}`。可选：l4-24g / rtx6000-48g / rtx6000-96g / memory"
+    )
+
+
+def _extract_quota_info_value(info: dict[str, Any], region: str) -> tuple[int, bool, str]:
+    """Extract `(current_raw_value, is_eligible, ineligibility_reason)` for `region` from a Cloud Quotas QuotaInfo."""
+    elig_obj = info.get("quotaIncreaseEligibility") or {}
+    eligible = bool(elig_obj.get("isEligible", False))
+    reason = str(elig_obj.get("ineligibilityReason") or "")
+
+    exact_val: int | None = None
+    fallback_val: int | None = None
+    for di in info.get("dimensionsInfos") or []:
+        if not isinstance(di, dict):
+            continue
+        dims = di.get("dimensions") or {}
+        locs = di.get("applicableLocations") or []
+        details = di.get("details") or {}
+        raw = details.get("value")
+        try:
+            parsed = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            parsed = 0
+        if dims.get("region") == region:
+            exact_val = parsed
+            break
+        if not dims and (not locs or region in locs):
+            fallback_val = parsed
+    val = exact_val if exact_val is not None else (fallback_val if fallback_val is not None else 0)
+    return val, eligible, reason
+
+
+def _extract_gcp_api_error(resp: httpx.Response) -> str:
+    """Extract a concise error message from a Google Cloud REST API error response."""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])
+    except ValueError:
+        pass
+    return (resp.text or "").strip()[:240] or f"HTTP {resp.status_code}"
+
+
 def _progress(callback: ProgressCallback | None, message: str) -> None:
     if callback is not None:
         callback(message)
@@ -268,8 +391,270 @@ class CrGpuEngine:
                 available_opts.append(f"{p.id} (非冗余)")
             if q.get(p.accelerator, {}).get("zonal", 0) > 0:
                 available_opts.append(f"{p.id} (冗余)")
-        avail_str = f"当前可用: {', '.join(available_opts)}" if available_opts else "当前区域暂无可用 GPU 配额，请前往 g.co/cloudrun/gpu-quota 申请"
+        avail_str = f"当前可用: {', '.join(available_opts)}" if available_opts else "当前区域暂无可用 GPU 配额，请运行 `crgpu quota request` 申请"
         return False, f"GCP 项目在 {self.config.region} 无 {preset.id} ({preset.accelerator}) {mode_zh}配额（{avail_str}）"
+
+    def quota_console_url(self, *, project_id: str | None = None) -> str:
+        """Return the direct GCP Console Cloud Quotas URL filtered to Cloud Run."""
+        pid = (project_id or self.load_config().project_id or "").strip()
+        if not pid or pid == "my-gcp-project":
+            return "https://g.co/cloudrun/gpu-quota"
+        return f"https://console.cloud.google.com/iam-admin/quotas?project={pid}&service=run.googleapis.com"
+
+    def _cloud_quotas_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        project_id: str,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        token = self._gcloud.access_token()
+        url = f"{CLOUD_QUOTAS_BASE}/projects/{project_id}/locations/global/{path.lstrip('/')}"
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            with self._direct_client() as client:
+                resp = client.request(method, url, headers=headers, params=params, json=json_body, timeout=20)
+        except (httpx.HTTPError, ValueError) as exc:
+            raise GcloudError(f"无法连接 Google Cloud Quotas API（请检查网络/代理）: {exc}") from None
+
+        if resp.status_code == 403 and "cloudquotas.googleapis.com" in resp.text and "SERVICE_DISABLED" in resp.text:
+            self._gcloud.enable_services(project_id, ["cloudquotas.googleapis.com"])
+            token = self._gcloud.access_token()
+            headers = {"Authorization": f"Bearer {token}"}
+            with self._direct_client() as client:
+                resp = client.request(method, url, headers=headers, params=params, json=json_body, timeout=20)
+        return resp
+
+    def list_cloud_quotas(self, *, region: str | None = None) -> dict[str, Any]:
+        """List live Cloud Run GPU & regional memory quotas plus any pending/granted quota increase requests."""
+        cfg = self.load_config()
+        pid = (cfg.project_id or "").strip()
+        if not pid or pid == "my-gcp-project":
+            raise CrGpuError("尚未绑定 GCP 项目，请先运行 `crgpu setup` 或 `crgpu gcp-login`。")
+        target_region = (region or cfg.region or "us-central1").strip()
+        console_url = self.quota_console_url(project_id=pid)
+
+        # Fetch existing quota preferences (pending/granted requests)
+        prefs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        pref_resp = self._cloud_quotas_request("GET", "quotaPreferences", project_id=pid, params={"pageSize": 100})
+        if pref_resp.status_code == 200:
+            for item in (pref_resp.json() or {}).get("quotaPreferences") or []:
+                if not isinstance(item, dict) or item.get("service") != "run.googleapis.com":
+                    continue
+                dims = item.get("dimensions") or {}
+                q_id = str(item.get("quotaId") or "")
+                q_reg = str(dims.get("region") or "")
+                if q_id and q_reg:
+                    prefs_by_key[(q_id, q_reg)] = item
+
+        rows: list[dict[str, Any]] = []
+        for spec in QUOTA_SPECS.values():
+            q_id = spec["quota_id"]
+            info_resp = self._cloud_quotas_request(
+                "GET",
+                f"services/run.googleapis.com/quotaInfos/{q_id}",
+                project_id=pid,
+            )
+            if info_resp.status_code != 200:
+                detail = _extract_gcp_api_error(info_resp)
+                raise GcloudError(f"查询配额 {q_id} 失败（HTTP {info_resp.status_code}）: {detail}")
+            info = info_resp.json()
+            raw_val, eligible, inelig_reason = _extract_quota_info_value(info, target_region)
+            scale = spec["scale"]
+            disp = round(raw_val / scale, 2) if scale > 1 else raw_val
+
+            pref_raw = prefs_by_key.get((q_id, target_region))
+            pref_summary: dict[str, Any] | None = None
+            if pref_raw:
+                qcfg = pref_raw.get("quotaConfig") or {}
+                pref_val_raw = int(qcfg.get("preferredValue") or 0)
+                granted_raw = qcfg.get("grantedValue")
+                pref_summary = {
+                    "name": str(pref_raw.get("name") or ""),
+                    "preferred_raw": pref_val_raw,
+                    "preferred_display": round(pref_val_raw / scale, 2) if scale > 1 else pref_val_raw,
+                    "granted_raw": int(granted_raw) if granted_raw is not None else None,
+                    "granted_display": (
+                        (round(int(granted_raw) / scale, 2) if scale > 1 else int(granted_raw))
+                        if granted_raw is not None
+                        else None
+                    ),
+                    "reconciling": bool(pref_raw.get("reconciling")),
+                    "state_detail": str(qcfg.get("stateDetail") or ""),
+                    "update_time": str(pref_raw.get("updateTime") or ""),
+                }
+
+            rows.append(
+                {
+                    "key": spec["key"],
+                    "target": spec["target"],
+                    "zonal": spec["zonal"],
+                    "quota_id": q_id,
+                    "metric": spec["metric"],
+                    "label": spec["label"],
+                    "unit_label": spec["unit_label"],
+                    "scale": scale,
+                    "current_raw": raw_val,
+                    "current_display": disp,
+                    "eligible": eligible,
+                    "ineligible_reason": inelig_reason,
+                    "default_request": spec["default_request"],
+                    "preference": pref_summary,
+                }
+            )
+        return {
+            "project_id": pid,
+            "region": target_region,
+            "console_url": console_url,
+            "quotas": rows,
+        }
+
+    def request_quota_increase(
+        self,
+        target: str,
+        *,
+        value: float | None = None,
+        zonal: bool = False,
+        region: str | None = None,
+        email: str = "",
+        justification: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Submit (or preview via dry_run) a Cloud Run GPU / Memory quota increase request via Cloud Quotas v1 API."""
+        cfg = self.load_config()
+        pid = (cfg.project_id or "").strip()
+        if not pid or pid == "my-gcp-project":
+            raise CrGpuError("尚未绑定 GCP 项目，请先运行 `crgpu setup` 或 `crgpu gcp-login`。")
+        spec = resolve_quota_spec(target, zonal=zonal)
+        target_region = (region or cfg.region or "us-central1").strip()
+        console_url = self.quota_console_url(project_id=pid)
+
+        req_display = float(spec["default_request"]) if value is None else float(value)
+        if not math.isfinite(req_display) or req_display <= 0:
+            raise CrGpuError(f"申请配额数值必须大于 0（当前输入: {value}）。")
+        scale = int(spec["scale"])
+        req_raw = int(round(req_display * scale))
+        if req_raw <= 0:
+            raise CrGpuError("换算后的配额目标值必须大于 0。")
+
+        # Verify current quota & eligibility first
+        info_resp = self._cloud_quotas_request(
+            "GET",
+            f"services/run.googleapis.com/quotaInfos/{spec['quota_id']}",
+            project_id=pid,
+        )
+        if info_resp.status_code != 200:
+            detail = _extract_gcp_api_error(info_resp)
+            raise GcloudError(f"查询当前配额失败（HTTP {info_resp.status_code}）: {detail}")
+        current_raw, eligible, inelig_reason = _extract_quota_info_value(info_resp.json(), target_region)
+        current_display = round(current_raw / scale, 2) if scale > 1 else current_raw
+
+        if req_raw <= current_raw:
+            raise CrGpuError(
+                f"目标配额 ({req_display:g} {spec['unit_label']}) 不大于当前已有配额 "
+                f"({current_display:g} {spec['unit_label']})，无需重复申请。"
+            )
+        if not eligible:
+            raise CrGpuError(
+                f"GCP 当前标记 {spec['label']} 暂不支持 API 提额（原因: {inelig_reason or 'INELIGIBLE'}），"
+                f"请前往网页控制台查看：{console_url}"
+            )
+
+        contact_email = (email or "").strip()
+        if not contact_email:
+            try:
+                contact_email = self._gcloud.active_account()
+            except GcloudError:
+                contact_email = ""
+        if not contact_email or "@" not in contact_email:
+            raise CrGpuError("无法自动获取联系邮箱，请通过 `--email you@example.com` 指定用于接收 GCP 审批通知的邮箱。")
+
+        just = (justification or "").strip()
+        if not just:
+            if spec["target"] == "memory":
+                just = (
+                    f"Increasing Cloud Run regional memory allocation in {target_region} to support "
+                    "on-demand GPU LLM inference services and smooth model switching."
+                )
+            else:
+                mode_en = "with zonal redundancy" if spec["zonal"] else "without zonal redundancy"
+                just = (
+                    f"Deploying on-demand serverless LLM inference workloads on Cloud Run "
+                    f"{spec['target']} GPU ({mode_en}) with scale-to-zero in {target_region}."
+                )
+
+        safe_region = re.sub(r"[^a-z0-9-]", "-", target_region.lower()).strip("-")
+        pref_id = f"crgpu-{spec['pref_slug']}-{safe_region}"[:63].rstrip("-")
+        payload = {
+            "service": "run.googleapis.com",
+            "quotaId": spec["quota_id"],
+            "dimensions": {"region": target_region},
+            "quotaConfig": {"preferredValue": str(req_raw)},
+            "contactEmail": contact_email,
+            "justification": just,
+        }
+
+        base_result: dict[str, Any] = {
+            "ok": True,
+            "dry_run": dry_run,
+            "submitted": False,
+            "project_id": pid,
+            "region": target_region,
+            "target": spec["target"],
+            "zonal": spec["zonal"],
+            "label": spec["label"],
+            "quota_id": spec["quota_id"],
+            "preference_id": pref_id,
+            "unit_label": spec["unit_label"],
+            "current_raw": current_raw,
+            "current_display": current_display,
+            "requested_raw": req_raw,
+            "requested_display": req_display,
+            "contact_email": contact_email,
+            "justification": just,
+            "console_url": console_url,
+            "payload": payload,
+        }
+        if dry_run:
+            return base_result
+
+        patch_resp = self._cloud_quotas_request(
+            "PATCH",
+            f"quotaPreferences/{pref_id}",
+            project_id=pid,
+            params={"allowMissing": "true"},
+            json_body=payload,
+        )
+        if patch_resp.status_code not in (200, 201):
+            detail = _extract_gcp_api_error(patch_resp)
+            hint = ""
+            if patch_resp.status_code == 403:
+                hint = "（请确认当前 Google 账号拥有 Quota Administrator / Service Usage Admin 权限，或改在网页控制台提交）"
+            raise GcloudError(
+                f"提交 GCP 配额申请失败（HTTP {patch_resp.status_code}）: {detail}{hint}\n网页入口: {console_url}"
+            )
+        body = patch_resp.json() if patch_resp.content else {}
+        qcfg = body.get("quotaConfig") or {}
+        granted_raw = qcfg.get("grantedValue")
+        granted_display = (
+            (round(int(granted_raw) / scale, 2) if scale > 1 else int(granted_raw))
+            if granted_raw is not None
+            else None
+        )
+        reconciling = bool(body.get("reconciling"))
+        state_detail = str(qcfg.get("stateDetail") or "")
+        return {
+            **base_result,
+            "submitted": True,
+            "preference_name": str(body.get("name") or ""),
+            "reconciling": reconciling,
+            "granted_raw": int(granted_raw) if granted_raw is not None else None,
+            "granted_display": granted_display,
+            "state_detail": state_detail,
+            "immediately_granted": (granted_raw is not None and int(granted_raw) >= req_raw and not reconciling),
+        }
 
     def gcp_doctor(self) -> GcpDoctorReport:
         """Run a read-only readiness & authentication audit for GCP + optional HuggingFace."""

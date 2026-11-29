@@ -642,3 +642,86 @@ def test_deploy_respects_register_new_api_false_even_when_gateway_configured(set
     res = engine.deploy(request(register_new_api=False))
     assert res.new_api_registered is False
     new_api.upsert_channel.assert_not_called()
+
+
+def test_list_and_request_cloud_quotas_via_cloudquotas_v1_api(setup):
+    from typer.testing import CliRunner
+    from crgpu.cli import app as cli_app, set_engine_factory
+
+    engine, gcloud, _, _, _, _, http, _ = setup
+    engine.save_config(replace(engine.config, project_id="real-proj", region="us-central1"))
+    gcloud.access_token.return_value = "fake-gcp-token"
+    gcloud.active_account.return_value = "dev@example.com"
+
+    # 1. list_cloud_quotas parses GPU, milli-GPU, bytes -> GiB and pending preference
+    def quota_handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if req.method == "GET" and path.endswith("/quotaPreferences"):
+            return httpx.Response(
+                200,
+                json={
+                    "quotaPreferences": [
+                        {
+                            "name": "projects/real-proj/locations/global/quotaPreferences/crgpu-l4-nonzonal-us-central1",
+                            "service": "run.googleapis.com",
+                            "quotaId": "NvidiaL4GpuAllocNoZonalRedundancyPerProjectRegion",
+                            "dimensions": {"region": "us-central1"},
+                            "quotaConfig": {"preferredValue": "3"},
+                            "reconciling": True,
+                        }
+                    ]
+                },
+            )
+        if req.method == "GET" and "NvidiaL4GpuAllocNoZonalRedundancy" in path:
+            return httpx.Response(200, json={"quotaIncreaseEligibility": {"isEligible": True}, "dimensionsInfos": [{"details": {}, "applicableLocations": ["us-central1"]}]})
+        if req.method == "GET" and "NvidiaL4GpuAllocPerProjectRegion" in path:
+            return httpx.Response(200, json={"quotaIncreaseEligibility": {"isEligible": True}, "dimensionsInfos": [{"details": {}, "applicableLocations": ["us-central1"]}]})
+        if req.method == "GET" and "NvidiaRtxPro6000GpuAllocNoZonalRedundancy" in path:
+            return httpx.Response(200, json={"quotaIncreaseEligibility": {"isEligible": True}, "dimensionsInfos": [{"dimensions": {"region": "us-central1"}, "details": {"value": "3000"}}]})
+        if req.method == "GET" and "NvidiaRtxPro6000GpuAllocPerProjectRegion" in path:
+            return httpx.Response(200, json={"quotaIncreaseEligibility": {"isEligible": True}, "dimensionsInfos": [{"details": {}, "applicableLocations": ["us-central1"]}]})
+        if req.method == "GET" and "MemAllocPerProjectRegion" in path:
+            return httpx.Response(200, json={"quotaIncreaseEligibility": {"isEligible": True}, "dimensionsInfos": [{"dimensions": {"region": "us-central1"}, "details": {"value": str(40 * 1024**3)}}]})
+        if req.method == "PATCH" and "/quotaPreferences/" in path:
+            body = json.loads(req.content)
+            return httpx.Response(
+                200,
+                json={
+                    "name": f"projects/real-proj/locations/global/quotaPreferences/{path.rsplit('/', 1)[-1]}",
+                    "quotaConfig": {"preferredValue": body["quotaConfig"]["preferredValue"]},
+                    "reconciling": True,
+                },
+            )
+        return httpx.Response(404)
+
+    http.side_effect = quota_handler
+    listed = engine.list_cloud_quotas()
+    by_key = {q["key"]: q for q in listed["quotas"]}
+    assert by_key["l4-nonzonal"]["current_display"] == 0
+    assert by_key["l4-nonzonal"]["preference"]["reconciling"] is True
+    assert by_key["rtx6000-nonzonal"]["current_display"] == 3.0
+    assert by_key["memory"]["current_display"] == 40.0
+
+    # 2. Reject requesting value <= current
+    with pytest.raises(CrGpuError, match="不大于当前已有配额"):
+        engine.request_quota_increase("memory", value=40)
+
+    # 3. Dry-run memory 80 GiB converts accurately to bytes without PATCH
+    dry = engine.request_quota_increase("memory", value=80, dry_run=True)
+    assert dry["dry_run"] is True and dry["submitted"] is False
+    assert dry["requested_raw"] == 80 * 1024**3
+    assert dry["contact_email"] == "dev@example.com"
+
+    # 4. Live PATCH for l4-24g submits exact payload via CLI `--yes --json`
+    set_engine_factory(lambda: engine)
+    try:
+        runner = CliRunner()
+        res = runner.invoke(cli_app, ["quota", "request", "l4-24g", "--value", "3", "--yes", "--json"])
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert payload["submitted"] is True
+        assert payload["requested_raw"] == 3
+        assert payload["reconciling"] is True
+        assert payload["preference_id"] == "crgpu-l4-nonzonal-us-central1"
+    finally:
+        set_engine_factory(None)

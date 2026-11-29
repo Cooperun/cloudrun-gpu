@@ -375,7 +375,7 @@ def test_tui_services_multiselect_sleep_and_deploy_studio_telemetry():
 
             # Restore hourly cap to $2.00/h -> re-enables Deploy button & Dry-Run works
             cap_input.value = "2.00"
-            await pilot.pause(0.05)
+            await pilot.pause(0.15)
             assert app.query_one("#btn-deploy", Button).disabled is False
 
             # Typing 'q' in search input must NOT quit the app!
@@ -429,6 +429,75 @@ def test_tui_services_multiselect_sleep_and_deploy_studio_telemetry():
             await pilot.pause(0.2)
             assert engine.bootstrap_calls == [("new-gcp-proj", "us-central1")]
             assert engine.config.project_id == "new-gcp-proj"
+
+    try:
+        asyncio.run(_run())
+    finally:
+        set_catalog_factory(None)
+
+
+def test_tui_quota_request_modal_submit_and_switch_preset():
+    set_catalog_factory(lambda _cfg: FakeCatalog())
+    engine = FakeTuiEngine()
+    quota_requests: list[tuple[str, float, bool]] = []
+
+    def _fetch_gpu_quotas():
+        return {
+            "nvidia-l4": {"non_zonal": 0, "zonal": 0},
+            "nvidia-rtx-pro-6000": {"non_zonal": 3000, "zonal": 0},
+        }
+
+    def _check_gpu_quota(preset_id: str, *, zonal_redundancy: bool = False, quotas=None):
+        if preset_id == "l4-24g":
+            return False, "GCP 项目在 us-central1 无 l4-24g (nvidia-l4) 非冗余配额（当前可用: rtx6000-48g (非冗余)）"
+        return True, ""
+
+    def _request_quota(target: str, *, value=None, zonal=False, region=None, email="", justification="", dry_run=False):
+        quota_requests.append((target, float(value or 3), bool(zonal)))
+        return {
+            "ok": True,
+            "submitted": True,
+            "label": "NVIDIA L4 GPU (非冗余)",
+            "unit_label": "张 GPU",
+            "current_display": 0,
+            "requested_display": float(value or 3),
+            "preference_id": "crgpu-l4-nonzonal-us-central1",
+            "console_url": "https://console.cloud.google.com/iam-admin/quotas?project=demo-proj",
+            "immediately_granted": False,
+        }
+
+    engine.fetch_gpu_quotas = _fetch_gpu_quotas  # type: ignore[attr-defined]
+    engine.check_gpu_quota_for_preset = _check_gpu_quota  # type: ignore[attr-defined]
+    engine.request_quota_increase = _request_quota  # type: ignore[attr-defined]
+    engine.quota_console_url = lambda: "https://console.cloud.google.com/iam-admin/quotas?project=demo-proj"  # type: ignore[attr-defined]
+
+    async def _run():
+        app = CrGpuApp(engine, initial_tab="tab-deploy")
+        async with app.run_test(size=(148, 42)) as pilot:
+            await pilot.pause(0.25)
+            # Switch to 0-quota l4-24g -> deploy button turns into clickable 申请该卡配额
+            app._selected_gpu = "l4-24g"
+            app._refresh_deploy_telemetry()
+            await pilot.pause(0.1)
+            btn = app.query_one("#btn-deploy", Button)
+            assert btn.disabled is False
+            assert "申请该卡配额" in str(btn.label)
+
+            # Click -> opens QuotaRequestScreen -> submit 4 GPUs
+            await pilot.click("#btn-deploy")
+            await pilot.pause(0.15)
+            app.screen.query_one("#quota-value-input", Input).value = "4"
+            await pilot.click("#btn-quota-submit")
+            await pilot.pause(0.2)
+            assert quota_requests == [("l4-24g", 4.0, False)]
+
+            # Open again -> click 切到 rtx6000-48g -> unlocks 构建并部署
+            await pilot.click("#btn-deploy")
+            await pilot.pause(0.15)
+            await pilot.click("#btn-quota-switch")
+            await pilot.pause(0.15)
+            assert app._selected_gpu == "rtx6000-48g"
+            assert "构建并部署" in str(app.query_one("#btn-deploy", Button).label)
 
     try:
         asyncio.run(_run())

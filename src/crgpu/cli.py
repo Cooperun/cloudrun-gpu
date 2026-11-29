@@ -2267,3 +2267,271 @@ def test_cmd(
         raise
     except Exception as exc:
         _fail_with_error(exc, json_output=json_output, service_name=name)
+
+
+# ---------------------------------------------------------------------------
+# 11. crgpu quota (list / request Cloud Run GPU & Memory quotas via GCP API)
+# ---------------------------------------------------------------------------
+
+quota_app = typer.Typer(
+    name="quota",
+    help=(
+        "查看与直接向 GCP 申请 Cloud Run GPU / 区域内存配额（Cloud Quotas v1 API）。\n\n"
+        "示例:\n"
+        "  crgpu quota                         # 查看当前区域 GPU 与内存配额及审批进度\n"
+        "  crgpu quota request l4-24g          # 申请 NVIDIA L4 非冗余配额（默认 3 张）\n"
+        "  crgpu quota request memory --value 80  # 申请区域内存配额至 80 GiB"
+    ),
+    no_args_is_help=False,
+)
+app.add_typer(quota_app, name="quota")
+
+
+def _render_quotas_table(data: dict[str, Any]) -> Any:
+    from rich.table import Table
+
+    tbl = Table(
+        title=f"Cloud Run GPU & 内存配额 ({data.get('project_id')} · {data.get('region')})",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    tbl.add_column("目标名", style="bold")
+    tbl.add_column("配额项")
+    tbl.add_column("当前配额", justify="right")
+    tbl.add_column("API 提额", justify="center")
+    tbl.add_column("申请/审批状态")
+
+    for row in data.get("quotas") or []:
+        target_cmd = f"{row['target']} --zonal" if row.get("zonal") else str(row["target"])
+        cur_val = row.get("current_display", 0)
+        unit = row.get("unit_label", "")
+        cur_str = f"[bold green]{cur_val:g} {unit}[/bold green]" if cur_val and cur_val > 0 else f"[bold red]0 {unit}[/bold red]"
+        elig_str = "[green]✓ 支持[/green]" if row.get("eligible") else f"[dim]✗ {row.get('ineligible_reason') or '不可'}[/dim]"
+        pref = row.get("preference")
+        if pref:
+            pv = pref.get("preferred_display")
+            gv = pref.get("granted_display")
+            if pref.get("reconciling"):
+                pref_str = f"[yellow]⏳ 审批中 → {pv:g} {unit}[/yellow]"
+            elif gv is not None and gv >= (pv or 0):
+                pref_str = f"[green]✓ 已批准 ({gv:g} {unit})[/green]"
+            else:
+                detail = pref.get("state_detail") or ""
+                pref_str = f"[cyan]已提交 → {pv:g} {unit}[/cyan]" + (f" ({detail})" if detail else "")
+        else:
+            pref_str = "[dim]-[/dim]"
+        tbl.add_row(target_cmd, str(row.get("label") or row.get("quota_id")), cur_str, elig_str, pref_str)
+    return tbl
+
+
+@quota_app.callback(invoke_without_command=True)
+def quota_callback(
+    ctx: typer.Context,
+    region: Annotated[
+        str | None,
+        typer.Option("--region", help="指定查询的 GCP 区域（缺省读取 config.toml）。"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """默认执行 `crgpu quota list` 查看当前区域 GPU 与内存配额。"""
+    if ctx.invoked_subcommand is not None:
+        return
+    quota_list_cmd(region=region, json_output=json_output)
+
+
+@quota_app.command("list")
+def quota_list_cmd(
+    region: Annotated[
+        str | None,
+        typer.Option("--region", help="指定查询的 GCP 区域（缺省读取 config.toml）。"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """查看当前 GCP 项目在指定区域的 Cloud Run GPU / 内存配额与提额审批状态。"""
+    try:
+        engine = get_engine()
+        data = engine.list_cloud_quotas(region=region)
+        if json_output:
+            _emit_json(data)
+            return
+        console = get_console()
+        console.print(_render_quotas_table(data))
+        console.print(
+            "[dim]直接命令行申请示例: "
+            "[bold cyan]crgpu quota request l4-24g --value 3[/bold cyan]  ·  "
+            "[bold cyan]crgpu quota request memory --value 80[/bold cyan][/dim]"
+        )
+        console.print(f"[dim]GCP 网页控制台: {data.get('console_url')}[/dim]")
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)
+
+
+@quota_app.command("request")
+def quota_request_cmd(
+    target: Annotated[
+        str | None,
+        typer.Argument(help="申请目标：l4-24g / rtx6000-48g / rtx6000-96g / memory（留空时交互选择）。"),
+    ] = None,
+    value: Annotated[
+        float | None,
+        typer.Option("--value", "-v", help="期望申请的目标配额值（GPU 张数或内存 GiB，留空用推荐默认值）。"),
+    ] = None,
+    zonal: Annotated[
+        bool,
+        typer.Option("--zonal/--no-zonal", help="申请区域冗余 GPU 配额（默认 --no-zonal 非冗余，更易批且省 ~36%）。"),
+    ] = False,
+    region: Annotated[
+        str | None,
+        typer.Option("--region", help="目标 GCP 区域（缺省读取 config.toml）。"),
+    ] = None,
+    email: Annotated[
+        str,
+        typer.Option("--email", help="接收 Google Cloud 审批结果的联系邮箱（缺省自动取当前 gcloud 账号邮箱）。"),
+    ] = "",
+    justification: Annotated[
+        str,
+        typer.Option("--justification", "-j", help="提额理由说明（缺省自动填写标准英文业务说明）。"),
+    ] = "",
+    open_console: Annotated[
+        bool,
+        typer.Option("--open", help="在默认浏览器同时打开 GCP Cloud Quotas 网页控制台。"),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="仅预演并输出即将提交的 Cloud Quotas API 请求体，不实际提交。"),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="跳过交互确认直接向 GCP 提交提额申请。"),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="输出机器可读的纯 JSON（无 ANSI 转义字符）。"),
+    ] = False,
+) -> None:
+    """直接通过 Google Cloud Quotas v1 API 提交 Cloud Run GPU 或区域内存配额提额申请。"""
+    try:
+        engine = get_engine()
+        interactive = is_interactive_tty() and not json_output
+        chosen_target = (target or "").strip()
+        chosen_zonal = zonal
+        chosen_value = value
+
+        if not chosen_target:
+            if not interactive:
+                raise ValueError("非交互模式下请指定配额目标，例如：`crgpu quota request l4-24g --value 3 --yes`")
+            console = get_console()
+            console.print("\n[bold cyan]请选择要向 GCP 申请提额的项目：[/bold cyan]")
+            choices = [
+                ("1", "l4-24g", False, 3.0, "NVIDIA L4 GPU (非冗余 · $1.05/h，适合 8B–14B 轻量模型)"),
+                ("2", "memory", False, 80.0, "Cloud Run 区域总内存 (40 GiB → 80 GiB，消除切卡 5 分钟冷却并支持 96GB 卡)"),
+                ("3", "rtx6000-48g", False, 2.0, "NVIDIA RTX Pro 6000 GPU (非冗余 · 整卡数，1 整卡 = 2 台 48GB)"),
+                ("4", "l4-24g", True, 3.0, "NVIDIA L4 GPU (区域冗余)"),
+                ("5", "rtx6000-48g", True, 2.0, "NVIDIA RTX Pro 6000 GPU (区域冗余)"),
+            ]
+            for num, _, _, _, desc in choices:
+                console.print(f"  [bold]{num}[/bold]. {desc}")
+            pick = typer.prompt("输入编号", default="1").strip()
+            matched = next((c for c in choices if c[0] == pick), choices[0])
+            _, chosen_target, chosen_zonal, def_val, _ = matched
+            if chosen_value is None:
+                chosen_value = float(typer.prompt("期望申请的目标配额数值", default=def_val))
+
+        if open_console:
+            import webbrowser
+
+            url = engine.quota_console_url()
+            webbrowser.open(url)
+            if not json_output:
+                get_console().print(f"[cyan]🌐 已在浏览器打开 GCP 配额页面: {url}[/cyan]")
+
+        # Always run dry_run preview first to validate current quota, eligibility & exact unit conversion
+        preview = engine.request_quota_increase(
+            chosen_target,
+            value=chosen_value,
+            zonal=chosen_zonal,
+            region=region,
+            email=email,
+            justification=justification,
+            dry_run=True,
+        )
+
+        if dry_run:
+            if json_output:
+                _emit_json(preview)
+            else:
+                get_console().print(
+                    Panel(
+                        f"[bold]配额项[/bold]: {safe_markup(preview['label'])}\n"
+                        f"[bold]项目/区域[/bold]: {safe_markup(preview['project_id'])} · {safe_markup(preview['region'])}\n"
+                        f"[bold]配额变化[/bold]: {preview['current_display']:g} → [bold green]{preview['requested_display']:g} {preview['unit_label']}[/bold green] "
+                        f"[dim](API 原始值: {preview['requested_raw']})[/dim]\n"
+                        f"[bold]联系邮箱[/bold]: {safe_markup(preview['contact_email'])}\n"
+                        f"[bold]申请理由[/bold]: {safe_markup(preview['justification'])}\n\n"
+                        "[yellow]DRY-RUN 预演完成，未实际向 GCP 提交。去掉 `--dry-run` 即可正式提交。[/yellow]",
+                        title="GCP Cloud Quotas 申请预演",
+                        border_style="yellow",
+                    )
+                )
+            return
+
+        if not yes:
+            if not interactive:
+                raise ValueError("非交互模式提交真实配额申请请加 `--yes`（或用 `--dry-run` 预演）。")
+            get_console().print(
+                Panel(
+                    f"[bold]配额项[/bold]: {safe_markup(preview['label'])}\n"
+                    f"[bold]项目/区域[/bold]: {safe_markup(preview['project_id'])} · {safe_markup(preview['region'])}\n"
+                    f"[bold]配额变化[/bold]: {preview['current_display']:g} → [bold green]{preview['requested_display']:g} {preview['unit_label']}[/bold green] "
+                    f"[dim](API 原始值: {preview['requested_raw']})[/dim]\n"
+                    f"[bold]联系邮箱[/bold]: {safe_markup(preview['contact_email'])}\n"
+                    f"[bold]申请理由[/bold]: {safe_markup(preview['justification'])}",
+                    title="确认提交 GCP 配额提额申请",
+                    border_style="cyan",
+                )
+            )
+            if not typer.confirm("确认立即通过 Google Cloud Quotas API 提交申请？", default=True):
+                get_console().print("[dim]已取消本次配额申请。[/dim]")
+                return
+
+        result = engine.request_quota_increase(
+            chosen_target,
+            value=chosen_value,
+            zonal=chosen_zonal,
+            region=region,
+            email=email,
+            justification=justification,
+            dry_run=False,
+        )
+        if json_output:
+            _emit_json(result)
+            return
+
+        status_line = (
+            f"[bold green]✓ GCP 已即时自动批准！（当前可用: {result.get('granted_display'):g} {result['unit_label']}）[/bold green]"
+            if result.get("immediately_granted")
+            else "[bold yellow]⏳ 已成功提交至 Google Cloud 配额审核队列（自动审批通常数分钟内生效，人工复核约数小时至 1 工作日，结果会发到联系邮箱）[/bold yellow]"
+        )
+        get_console().print(
+            Panel(
+                f"{status_line}\n\n"
+                f"[bold]申请单 ID[/bold]: {safe_markup(result.get('preference_id', ''))}\n"
+                f"[bold]配额变更[/bold]: {result['current_display']:g} → {result['requested_display']:g} {result['unit_label']} ({result['region']})\n"
+                f"[bold]进度查询[/bold]: 运行 [bold cyan]crgpu quota list[/bold cyan]\n"
+                f"[bold]网页跟踪[/bold]: {safe_markup(result.get('console_url', ''))}",
+                title="✅ GCP 配额申请已受理",
+                border_style="green",
+            )
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _fail_with_error(exc, json_output=json_output)

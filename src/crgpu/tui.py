@@ -370,6 +370,119 @@ class GcpSetupScreen(ModalScreen[tuple[str, str, str] | None]):
             proj_input.value = suggested_project
 
 
+class QuotaRequestScreen(ModalScreen[dict[str, Any] | None]):
+    """Interactive GCP Cloud Quotas v1 request dialog right inside the TUI."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "取消"),
+    ]
+
+    def __init__(
+        self,
+        *,
+        target: str,
+        zonal: bool,
+        project_id: str,
+        region: str,
+        console_url: str,
+        recommended_preset: str = "",
+        reason_banner: str = "",
+    ) -> None:
+        super().__init__()
+        self._target = target
+        self._zonal = zonal
+        self._project_id = project_id
+        self._region = region
+        self._console_url = console_url
+        self._recommended_preset = recommended_preset
+        self._reason_banner = reason_banner
+
+    def compose(self) -> ComposeResult:
+        is_mem = self._target == "memory"
+        default_val = "80" if is_mem else ("3" if "l4" in self._target else "2")
+        unit_hint = "目标内存 (GiB)" if is_mem else "目标 GPU 张数"
+        mode_zh = "区域冗余" if self._zonal else "非冗余"
+        title_desc = (
+            f"Cloud Run 区域内存配额 ({self._region})"
+            if is_mem
+            else f"{self._target} ({mode_zh}) GPU 配额 ({self._region})"
+        )
+        banner_line = f"[yellow]{escape_markup(self._reason_banner)}[/yellow]\n\n" if self._reason_banner else ""
+        switch_tip = (
+            f"• 也可以点下方 [bold cyan]「切到 {escape_markup(self._recommended_preset)}」[/bold cyan] 立即使用当前已有配额的显卡部署。\n"
+            if self._recommended_preset
+            else ""
+        )
+        with Vertical(id="quota-req-dialog") as dlg:
+            dlg.border_title = f"GCP 配额申请 · {title_desc}"
+            yield Static(
+                banner_line
+                + f"[bold]GCP 项目[/bold]: {escape_markup(self._project_id or '未配置')}  ·  [bold]区域[/bold]: {escape_markup(self._region)}\n"
+                + f"[bold]申请项目[/bold]: {escape_markup(title_desc)}\n"
+                + "• 点 [bold green]「提交 GCP 配额申请」[/bold green] 将直接调用 Google Cloud Quotas v1 API 提交提额单（联系邮箱自动取当前 gcloud 账号）。\n"
+                + switch_tip
+                + "[dim]命令行同样支持: crgpu quota list  /  crgpu quota request l4-24g --value 3  /  crgpu quota request memory --value 80[/dim]",
+                id="quota-req-body",
+            )
+            with Horizontal(id="quota-req-inputs"):
+                yield Input(value=default_val, placeholder=unit_hint, id="quota-value-input")
+                yield Input(
+                    value="",
+                    placeholder="提额理由（留空自动填标准英文业务说明）",
+                    id="quota-reason-input",
+                )
+            with Horizontal(id="quota-req-actions"):
+                yield Button("取消", id="btn-quota-cancel", compact=True)
+                yield Button("打开网页控制台", id="btn-quota-open", compact=True)
+                if self._recommended_preset:
+                    yield Button(f"切到 {self._recommended_preset}", id="btn-quota-switch", variant="primary", compact=True)
+                yield Button("提交 GCP 配额申请", id="btn-quota-submit", variant="success", compact=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#quota-value-input", Input).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-quota-cancel")
+    def _on_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#btn-quota-open")
+    def _on_open_console(self) -> None:
+        try:
+            webbrowser.open(self._console_url)
+            self.app.notify("已在浏览器打开 GCP Cloud Quotas 页面。", timeout=4)
+        except Exception:
+            self.app.notify(f"请手动打开: {self._console_url}", severity="warning", timeout=6)
+
+    @on(Button.Pressed, "#btn-quota-switch")
+    def _on_switch(self) -> None:
+        if self._recommended_preset:
+            self.dismiss({"action": "switch", "preset": self._recommended_preset})
+
+    @on(Button.Pressed, "#btn-quota-submit")
+    def _on_submit(self) -> None:
+        raw_val = self.query_one("#quota-value-input", Input).value.strip()
+        try:
+            val = float(raw_val)
+            if val <= 0:
+                raise ValueError
+        except ValueError:
+            self.app.notify("请输入大于 0 的目标配额数值。", severity="error")
+            return
+        reason = self.query_one("#quota-reason-input", Input).value.strip()
+        self.dismiss(
+            {
+                "action": "submit",
+                "target": self._target,
+                "zonal": self._zonal,
+                "value": val,
+                "justification": reason,
+            }
+        )
+
+
 class CrGpuApp(App[None]):
     """Full-screen keyboard-driven Textual TUI for Cloud Run GPU lifecycle & performance studio."""
 
@@ -390,6 +503,7 @@ class CrGpuApp(App[None]):
         Binding("/", "focus_search", "Search"),
         Binding("c", "open_gcp_setup", "GCP Auth"),
         Binding("h", "open_hf_login", "HF Auth"),
+        Binding("k", "open_quota_modal", "Quota"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -416,6 +530,7 @@ class CrGpuApp(App[None]):
         self._repo_access: dict[str, str] = {}  # repo_id -> "ok" | "need_login" | "need_agree" | "checking" | "unknown"
         self._gpu_quotas: dict[str, dict[str, int]] | None = None
         self._quants_loaded: bool = False
+        self._quota_action_target: str = ""
 
     def compose(self) -> ComposeResult:
         cfg = self.engine.load_config()
@@ -519,6 +634,7 @@ class CrGpuApp(App[None]):
                         with Horizontal(id="deploy-btn-row"):
                             yield Button("Dry-Run YAML", id="btn-dry-run", compact=True)
                             yield Button("构建并部署", id="btn-deploy", variant="success", compact=True)
+                            yield Button("配额申请", id="btn-quota", compact=True)
 
             # ==================== TAB 3: BUDGET & PERF MATRIX ====================
             with TabPane("3 · Budget & Perf", id="tab-matrix"):
@@ -559,7 +675,26 @@ class CrGpuApp(App[None]):
             q = None
         if q:
             self._gpu_quotas = q
+            self.call_from_thread(self._update_gpu_radio_quota_labels)
             self.call_from_thread(self._refresh_deploy_telemetry)
+
+    def _update_gpu_radio_quota_labels(self) -> None:
+        if not self._gpu_quotas:
+            return
+        base_labels = {
+            "l4-24g": ("nvidia-l4", "l4-24g      · L4 24GB ($1.05/h)"),
+            "rtx6000-48g": ("nvidia-rtx-pro-6000", "rtx6000-48g · RTX6000 48GB ($1.59/h)"),
+            "rtx6000-96g": ("nvidia-rtx-pro-6000", "rtx6000-96g · RTX6000 96GB ($3.19/h)"),
+        }
+        zonal = self.query_one("#chk-zonal", Checkbox).value
+        mode = "zonal" if zonal else "non_zonal"
+        for pid, (accel, base) in base_labels.items():
+            lim = self._gpu_quotas.get(accel, {}).get(mode, 0)
+            tag = " ✓有配额" if lim > 0 else " ✗无配额"
+            try:
+                self.query_one(f"#gpu-{pid}", RadioButton).label = f"{base}{tag}"
+            except Exception:
+                pass
 
     def _focus_tab_primary_widget(self, tab_id: str) -> None:
         target_map = {
@@ -1228,7 +1363,98 @@ class CrGpuApp(App[None]):
 
     @on(Checkbox.Changed, "#check-row Checkbox")
     def _on_deploy_check_changed(self) -> None:
+        self._update_gpu_radio_quota_labels()
         self._refresh_deploy_telemetry()
+
+    def _recommended_available_preset(self, *, zonal: bool) -> str:
+        if not self._gpu_quotas:
+            return ""
+        cfg = self.engine.load_config()
+        mode = "zonal" if zonal else "non_zonal"
+        for preset in self.engine.list_presets():
+            if preset.id == self._selected_gpu:
+                continue
+            if self._gpu_quotas.get(preset.accelerator, {}).get(mode, 0) > 0 and preset.memory_gi <= cfg.regional_memory_quota_gi:
+                return preset.id
+        return ""
+
+    def action_open_quota_modal(self, *, target: str | None = None, reason: str = "") -> None:
+        cfg = self.engine.load_config()
+        zonal = self.query_one("#chk-zonal", Checkbox).value
+        chosen_target = target or self._quota_action_target or self._selected_gpu
+        console_fn = getattr(self.engine, "quota_console_url", None)
+        console_url = console_fn() if callable(console_fn) else "https://g.co/cloudrun/gpu-quota"
+        rec_preset = "" if chosen_target == "memory" else self._recommended_available_preset(zonal=zonal)
+
+        def _on_result(res: dict[str, Any] | None) -> None:
+            if not res:
+                return
+            act = res.get("action")
+            if act == "switch" and res.get("preset"):
+                new_pid = str(res["preset"])
+                self._selected_gpu = new_pid
+                try:
+                    self.query_one(f"#gpu-{new_pid}", RadioButton).value = True
+                except Exception:
+                    pass
+                self._refresh_deploy_telemetry()
+                self._log(f"[green]✓ 已切换至可用卡型 {escape_markup(new_pid)}。[/green]")
+            elif act == "submit":
+                self._bg_submit_quota_request(
+                    target=str(res["target"]),
+                    zonal=bool(res["zonal"]),
+                    value=float(res["value"]),
+                    justification=str(res.get("justification") or ""),
+                )
+
+        self.push_screen(
+            QuotaRequestScreen(
+                target=chosen_target,
+                zonal=zonal if chosen_target != "memory" else False,
+                project_id=cfg.project_id,
+                region=cfg.region or "us-central1",
+                console_url=console_url,
+                recommended_preset=rec_preset,
+                reason_banner=reason,
+            ),
+            _on_result,
+        )
+
+    @on(Button.Pressed, "#btn-quota")
+    def _on_quota_btn(self) -> None:
+        self.action_open_quota_modal()
+
+    @work(thread=True)
+    def _bg_submit_quota_request(self, *, target: str, zonal: bool, value: float, justification: str) -> None:
+        fn = getattr(self.engine, "request_quota_increase", None)
+        if not callable(fn):
+            self.call_from_thread(self._log, "[yellow]请在命令行运行 crgpu quota request 提交配额申请。[/yellow]")
+            return
+        self.call_from_thread(
+            self._log,
+            f"[cyan]📨 正在向 Google Cloud Quotas API 提交配额申请 ({escape_markup(target)} → {value:g})...[/cyan]",
+        )
+        try:
+            res = fn(target, value=value, zonal=zonal, justification=justification, dry_run=False)
+            if res.get("immediately_granted"):
+                self.call_from_thread(
+                    self._log,
+                    f"[bold green]✓ GCP 已即时批准配额: {escape_markup(res['label'])} → {res.get('granted_display'):g} {escape_markup(res['unit_label'])}！[/bold green]",
+                )
+                self.call_from_thread(self.notify, "GCP 配额已即时批准！", timeout=6)
+                self._bg_fetch_gpu_quotas()
+            else:
+                self.call_from_thread(
+                    self._log,
+                    f"[bold yellow]⏳ 已提交 GCP 配额审核 ({escape_markup(res.get('preference_id', ''))}): "
+                    f"{res['current_display']:g} → {res['requested_display']:g} {escape_markup(res['unit_label'])} · "
+                    f"跟踪: {escape_markup(res.get('console_url', ''))}[/bold yellow]",
+                )
+                self.call_from_thread(self.notify, "已提交 GCP 配额审核，结果将发往你的 Google 邮箱", timeout=6)
+        except Exception as exc:
+            err = redact_text(str(exc))
+            self.call_from_thread(self._log, f"[red]✗ 配额申请失败: {escape_markup(err)}[/red]")
+            self.call_from_thread(self.notify, f"配额申请失败: {err[:70]}", severity="error", timeout=6)
 
     @on(Select.Changed, "#auth-select")
     def _on_auth_changed(self) -> None:
@@ -1245,8 +1471,14 @@ class CrGpuApp(App[None]):
         return 16.0, 0.0, ""
 
     def _refresh_deploy_telemetry(self) -> None:
+        if not self.is_mounted:
+            return
+        try:
+            cap_input = self.query_one("#cap-input", Input)
+        except Exception:
+            return
         cfg = self.engine.load_config()
-        cap = _parse_pos_float(self.query_one("#cap-input", Input).value, cfg.default_max_hourly_usd)
+        cap = _parse_pos_float(cap_input.value, cfg.default_max_hourly_usd)
         zonal = self.query_one("#chk-zonal", Checkbox).value
         auth_val = str(self.query_one("#auth-select", Select).value)
         is_sidecar = auth_val == AuthMode.SIDECAR.value
@@ -1291,29 +1523,40 @@ class CrGpuApp(App[None]):
                 gpu_quota_err = q_reason
 
         blocked = ""
+        quota_action_target = ""
         if over_budget:
             blocked = f"超出小时上限 (${est.max_total_usd_per_hour:.2f}/h > ${cap:.2f}/h)"
         elif over_quota:
             blocked = f"超出区域内存配额 ({mem_needed:.1f} GiB > {cfg.regional_memory_quota_gi} GiB)"
+            quota_action_target = "memory"
         elif gpu_quota_err:
             blocked = gpu_quota_err
+            quota_action_target = self._selected_gpu
         elif no_single_gguf:
             blocked = "该仓库无单文件标准 GGUF（仅含多分片超大权重 / draft 辅助头 / imatrix / patch / 定制 fork 量化，请换标准单文件仓库）"
         elif pred.vram_fit == "oom":
             blocked = f"显存不足 OOM（预估 {pred.vram_total_gib:.1f} GiB > {pred.vram_capacity_gib:.0f} GiB，请换更低量化或更大显存 GPU）"
         self._deploy_blocked_reason = blocked
+        self._quota_action_target = quota_action_target
 
         card = self.query_one("#telemetry-card", Static)
         card.set_class(bool(blocked) or pred.vram_fit == "oom", "over-budget")
         deploy_btn = self.query_one("#btn-deploy", Button)
         dry_btn = self.query_one("#btn-dry-run", Button)
-        deploy_btn.disabled = self._deploy_in_progress or bool(blocked) or (self._selected_item is None)
+        quota_clickable = bool(quota_action_target) and not gcp_unconfigured
+        deploy_btn.disabled = self._deploy_in_progress or (bool(blocked) and not quota_clickable) or (self._selected_item is None)
         dry_btn.disabled = self._deploy_in_progress or bool(blocked) or (self._selected_item is None)
         if self._deploy_in_progress:
             deploy_btn.label = "⏳ 构建部署中..."
             deploy_btn.variant = "default"
         elif gcp_unconfigured:
             deploy_btn.label = "配置 GCP 鉴权"
+            deploy_btn.variant = "warning"
+        elif quota_action_target == "memory":
+            deploy_btn.label = "申请内存配额"
+            deploy_btn.variant = "warning"
+        elif quota_action_target:
+            deploy_btn.label = "申请该卡配额"
             deploy_btn.variant = "warning"
         elif gated_unauth:
             deploy_btn.label = "配置 HF 登录"
@@ -1377,6 +1620,9 @@ class CrGpuApp(App[None]):
             self._log("[yellow]请先在左侧选定一个模型或镜像。[/yellow]")
             return
         if self._deploy_blocked_reason:
+            if not dry_run and self._quota_action_target:
+                self.action_open_quota_modal(target=self._quota_action_target, reason=self._deploy_blocked_reason)
+                return
             self.notify(f"已拦截: {self._deploy_blocked_reason}", severity="error")
             self._log(f"[red]✕ 已拦截: {escape_markup(self._deploy_blocked_reason)}[/red]")
             return
