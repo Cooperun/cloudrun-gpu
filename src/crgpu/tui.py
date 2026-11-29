@@ -1450,6 +1450,7 @@ class CrGpuApp(App[None]):
             ctx_size=32768 if preset.vram_gb <= 24 else 65536,
             reasoning_effort=reasoning,
             run_hooks=True,
+            register_new_api=(cfg.gateway_type == "new-api" and bool(cfg.new_api_url)),
             dry_run=dry_run,
         )
 

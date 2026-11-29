@@ -1562,13 +1562,13 @@ def deploy_cmd(
         ),
     ] = True,
     register_newapi: Annotated[
-        bool,
+        bool | None,
         typer.Option(
             "--register-newapi/--no-register-newapi",
-            help="可选适配器：部署后自动注册/更新外部 New API 网关渠道（需先在配置中开启 gateway_type=new-api 或 new_api_url）。",
+            help="可选适配器：部署后自动注册/更新外部 New API 网关渠道（缺省跟随 config.toml 的 gateway_type 设置）。",
             rich_help_panel="生态集成与输出",
         ),
-    ] = False,
+    ] = None,
     sync_resman: Annotated[
         bool,
         typer.Option(
@@ -1714,6 +1714,11 @@ def deploy_cmd(
 
         preset = engine.get_preset(resolved_preset)
 
+        effective_register_newapi = (
+            (cfg.gateway_type == "new-api" and bool(cfg.new_api_url))
+            if register_newapi is None
+            else bool(register_newapi)
+        )
         req = DeployRequest(
             name=resolved_name,
             image=resolved_image,
@@ -1729,7 +1734,7 @@ def deploy_cmd(
             reasoning_effort=reasoning_effort,
             max_instances=max_instances,
             run_hooks=run_hooks,
-            register_new_api=register_newapi,
+            register_new_api=effective_register_newapi,
             sync_resman=sync_resman,
             dry_run=dry_run,
         )

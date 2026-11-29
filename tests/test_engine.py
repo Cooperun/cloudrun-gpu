@@ -622,3 +622,23 @@ def test_deploy_failure_surfaces_cloud_run_crash_logs_and_redacts_secret(setup):
     assert "SIGSEGV" in msg
     assert MOCK_KEY not in msg
     assert REDACTED in msg
+
+
+def test_deploy_memory_quota_failure_adds_cooldown_hint_and_cleans_orphan_service(setup):
+    engine, gcloud, _, _, _, _, _, _ = setup
+    gcloud.replace_service.side_effect = GcloudError(
+        "gcloud run services failed. ERROR: (gcloud.run.services.replace) Quota exceeded for total allowable memory per project per region."
+    )
+    with pytest.raises(GcloudError) as exc:
+        engine.deploy(request())
+    msg = str(exc.value)
+    assert "3–5 分钟冷却时间" in msg
+    gcloud.delete_service.assert_called_once_with("demo", region=engine.config.region, project=engine.config.project_id)
+
+
+def test_deploy_respects_register_new_api_false_even_when_gateway_configured(setup):
+    engine, _, _, new_api, _, _, _, _ = setup
+    engine.save_config(replace(engine.config, gateway_type="new-api", new_api_url="http://127.0.0.1:3000"))
+    res = engine.deploy(request(register_new_api=False))
+    assert res.new_api_registered is False
+    new_api.upsert_channel.assert_not_called()

@@ -800,9 +800,34 @@ class CrGpuEngine:
         err: GcloudError,
         *,
         secret: str | None = None,
+        is_new_service: bool = False,
     ) -> GcloudError:
-        """Enrich Cloud Run container startup errors with tail container logs and actionable diagnosis."""
+        """Enrich Cloud Run deploy/startup errors with quota guidance, orphan cleanup, and container logs."""
         combined = f"{err} {err.stderr or ''}".lower()
+        if "quota exceeded for total allowable memory" in combined:
+            if is_new_service:
+                try:
+                    self._gcloud.delete_service(record.name, region=record.region, project=record.project_id)
+                except Exception:
+                    pass
+            active_others = [
+                s.name for s in self.list_services()
+                if s.name != record.name and s.state != RuntimeState.SLEEPING
+            ]
+            quota_gi = self.config.regional_memory_quota_gi
+            if active_others:
+                hint = (
+                    f"\n\n诊断提示：当前区域内存配额（{quota_gi} GiB）已被在线服务（{', '.join(active_others)}）占用，"
+                    "请先运行 `crgpu sleep` 休眠旧服务后再部署新模型。"
+                )
+            else:
+                hint = (
+                    f"\n\n诊断提示：当前区域内存配额（{quota_gi} GiB）尚未释放。"
+                    "如果你刚刚休眠/删除过满配额 GPU 服务，Cloud Run 后台回收区域内存配额通常需要 3–5 分钟冷却时间；"
+                    "请稍等几分钟后直接重试部署（镜像已保留，无需重新构建）。"
+                )
+            return GcloudError(f"{err}{hint}", returncode=err.returncode, stderr=err.stderr)
+
         if not any(tok in combined for tok in ("startup probe", "failed to start", "healthcheckcontainererror", "terminated", "container")):
             return err
         fetch_logs = getattr(self._gcloud, "recent_service_logs", None)
@@ -895,14 +920,14 @@ class CrGpuEngine:
             try:
                 replaced = self._gcloud.replace_service(record, self._render(record, key))
             except GcloudError as exc:
-                raise self._diagnose_deploy_failure(record, exc, secret=key) from None
+                raise self._diagnose_deploy_failure(record, exc, secret=key, is_new_service=previous is None) from None
             self._update_location(record, replaced)
             record.updated_at = self._timestamp()
             self._store.upsert(record, secret=key)
             self._update_storage(record, warnings)
             self._store.upsert(record, secret=key)
 
-            use_gateway = req.register_new_api or (self.config.gateway_type == "new-api" and bool(self.config.new_api_url))
+            use_gateway = bool(req.register_new_api)
             registered = False
             if use_gateway and key:
                 _progress(on_progress, "Registering the service with configured gateway adapter.")
