@@ -725,3 +725,47 @@ def test_list_and_request_cloud_quotas_via_cloudquotas_v1_api(setup):
         assert payload["preference_id"] == "crgpu-l4-nonzonal-us-central1"
     finally:
         set_engine_factory(None)
+
+
+def test_usage_snippets_render_bearer_iam_and_gateway_without_secrets():
+    from io import StringIO
+    from rich.console import Console
+    from crgpu.ui import build_usage_snippets, render_deploy_result, render_test_result, render_wake_result
+    from crgpu.contracts import CostEstimate, DeployResult, ServiceRecord, TestResult, WakeResult
+
+    rec = ServiceRecord(
+        name="demo-llm",
+        image="us-central1-docker.pkg.dev/p/r/demo-llm:q4",
+        preset_id="rtx6000-48g",
+        runner=RunnerType.LLAMA_CPP,
+        auth_mode=AuthMode.BEARER,
+        secret_ref="keychain://crgpu/api/crgpu-demo-llm",
+        model_alias="demo-llm",
+        region="us-central1",
+        project_id="p",
+        url="https://demo-llm.us-central1.run.app",
+        budget=HourlyBudgetPolicy(2.0),
+        new_api_channel_id=9,
+    )
+    sn = build_usage_snippets(rec, gateway_url="http://127.0.0.1:3000")
+    assert sn["base_url"] == "https://demo-llm.us-central1.run.app/v1"
+    assert sn["gateway_base_url"] == "http://127.0.0.1:3000/v1"
+    assert 'security find-generic-password -s "crgpu.api" -a "crgpu-demo-llm" -w' in sn["curl_multiline"]
+    assert "crgpu test demo-llm" in sn["test_cmd"]
+    assert "crgpu sleep demo-llm" in sn["sleep_cmd"]
+
+    # IAM mode uses gcloud identity token instead of Keychain
+    iam_rec = replace(rec, auth_mode=AuthMode.IAM, secret_ref="", new_api_channel_id=None)
+    sn_iam = build_usage_snippets(iam_rec)
+    assert "gcloud auth print-identity-token" in sn_iam["curl_multiline"]
+
+    # Rich renderers include usage examples panel on deploy / wake / test success
+    buf = StringIO()
+    con = Console(file=buf, width=120, force_terminal=False)
+    cost = CostEstimate("rtx6000-48g", 1, False, 0.66, 0.65, 0.29, 1.59, 1.59, 0.00044)
+    con.print(render_deploy_result(DeployResult(rec, cost, True), gateway_url="http://127.0.0.1:3000"))
+    con.print(render_wake_result(WakeResult("demo-llm", rec.url, True, False, 5.0, 200, 1.59, 2.0), record=rec))
+    con.print(render_test_result(TestResult("demo-llm", rec.url, True, 100.0, True, True, True, 200.0, "OK", 88.0), auth_mode=AuthMode.BEARER, record=rec))
+    rendered = buf.getvalue()
+    assert rendered.count("快速调用与测试样例") == 3
+    assert "curl -sS https://demo-llm.us-central1.run.app/v1/chat/completions" in rendered

@@ -382,7 +382,10 @@ def test_tui_services_multiselect_sleep_and_deploy_studio_telemetry():
             await pilot.press("/")
             await pilot.pause(0.05)
             await pilot.press("q", "w", "e", "n", "enter")
-            await pilot.pause(0.2)
+            for _ in range(40):
+                await pilot.pause(0.05)
+                if app.query_one("#models-table", DataTable).row_count == 1 and app._quants_loaded and app._selected_quant is not None:
+                    break
             assert app.is_running
             assert app.query_one("#models-table", DataTable).row_count == 1
 

@@ -1764,7 +1764,7 @@ def deploy_cmd(
             _emit_json(result)
             return
 
-        get_console().print(render_deploy_result(result))
+        get_console().print(render_deploy_result(result, gateway_url=cfg.new_api_url))
     except typer.Exit:
         raise
     except Exception as exc:
@@ -2015,7 +2015,15 @@ def wake_cmd(
                 _emit_json(result)
         else:
             console = get_console()
-            console.print(render_wake_result(result))
+            wake_rec = None
+            gw_url = ""
+            if result.ready:
+                try:
+                    wake_rec = engine.get_service(name)
+                    gw_url = engine.load_config().new_api_url
+                except Exception:
+                    wake_rec = None
+            console.print(render_wake_result(result, record=wake_rec, gateway_url=gw_url))
             if redeployed_but_not_ready:
                 console.print(
                     Panel(
@@ -2259,7 +2267,14 @@ def test_cmd(
             payload["passed"] = all_ok
             _emit_json(payload)
         else:
-            get_console().print(render_test_result(result, auth_mode=record.auth_mode))
+            gw_url = ""
+            try:
+                gw_url = engine.load_config().new_api_url
+            except Exception:
+                pass
+            get_console().print(
+                render_test_result(result, auth_mode=record.auth_mode, record=record, gateway_url=gw_url)
+            )
 
         if not all_ok:
             raise typer.Exit(code=EXIT_ERROR)

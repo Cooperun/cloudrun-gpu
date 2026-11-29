@@ -8,6 +8,7 @@ codes into `--json` output.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -708,11 +709,125 @@ def render_guard_ticks(ticks: list[GuardTickResult]) -> RenderableType:
     return table
 
 
+_KEYCHAIN_REF_RE = re.compile(r"^keychain://([a-z][a-z0-9_-]{1,31})/api/([a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127})$")
+
+
+def build_usage_snippets(
+    record: ServiceRecord,
+    *,
+    url: str = "",
+    gateway_url: str = "",
+) -> dict[str, str]:
+    """Build copy-ready, zero-plaintext-secret CLI / curl / OpenAI client test snippets for a service."""
+    base_url = (url or record.url or "").rstrip("/")
+    model_alias = record.model_alias or record.name
+    test_cmd = f'crgpu test {record.name} --prompt "用一句话介绍你自己" --max-tokens 256'
+    sleep_cmd = f"crgpu sleep {record.name}"
+
+    payload_json = json.dumps(
+        {
+            "model": model_alias,
+            "messages": [{"role": "user", "content": "你好，用一句话介绍你自己"}],
+            "max_tokens": 256,
+        },
+        ensure_ascii=False,
+    )
+
+    if record.auth_mode == AuthMode.IAM:
+        key_cmd = 'TOKEN=$(gcloud auth print-identity-token)'
+        auth_header = 'Authorization: Bearer ${TOKEN}'
+        auth_note = "IAM 身份令牌（gcloud auth print-identity-token）"
+    else:
+        match = _KEYCHAIN_REF_RE.fullmatch(record.secret_ref or "")
+        if match:
+            ns, acct = match[1], match[2]
+            key_cmd = f'API_KEY=$(security find-generic-password -s "{ns}.api" -a "{acct}" -w)'
+        else:
+            key_cmd = 'API_KEY="<your-api-key-from-keychain>"'
+        auth_header = 'Authorization: Bearer ${API_KEY}'
+        auth_note = f"Keychain ({mask_secret_ref(record.secret_ref)})"
+
+    endpoint = f"{base_url}/v1/chat/completions" if base_url else "<service-url>/v1/chat/completions"
+    curl_multiline = (
+        f"{key_cmd}\n"
+        f"curl -sS {endpoint} \\\n"
+        f'  -H "{auth_header}" \\\n'
+        f'  -H "Content-Type: application/json" \\\n'
+        f"  -d '{payload_json}'"
+    )
+    curl_oneline = (
+        f'{key_cmd} && curl -sS {endpoint} -H "{auth_header}" '
+        f'-H "Content-Type: application/json" -d \'{payload_json}\''
+    )
+
+    gw_base = ""
+    gw_test_cmd = ""
+    if record.new_api_channel_id is not None and gateway_url.strip():
+        gw_base = f"{gateway_url.strip().rstrip('/')}/v1"
+        gw_test_cmd = f'crgpu test {record.name} --via-newapi --prompt "你好" --max-tokens 256'
+
+    return {
+        "base_url": f"{base_url}/v1" if base_url else "",
+        "model": model_alias,
+        "auth_note": auth_note,
+        "test_cmd": test_cmd,
+        "sleep_cmd": sleep_cmd,
+        "curl_multiline": curl_multiline,
+        "curl_oneline": curl_oneline,
+        "gateway_base_url": gw_base,
+        "gateway_test_cmd": gw_test_cmd,
+    }
+
+
+def render_usage_examples(
+    record: ServiceRecord,
+    *,
+    url: str = "",
+    gateway_url: str = "",
+) -> Panel:
+    """Render a copy-ready call & test examples card (never printing plaintext secrets)."""
+    sn = build_usage_snippets(record, url=url, gateway_url=gateway_url)
+    lines: list[RenderableType] = []
+
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column("方式", style="bold cyan", no_wrap=True)
+    grid.add_column("内容")
+
+    grid.add_row("1. CLI 一键测速", safe_markup(sn["test_cmd"]))
+    if sn["base_url"]:
+        grid.add_row(
+            "2. OpenAI 客户端",
+            safe_markup(f"Base URL: {sn['base_url']}  ·  Model: {sn['model']}  ·  凭据: {sn['auth_note']}"),
+        )
+    if sn["gateway_base_url"]:
+        grid.add_row(
+            "   本地网关接入",
+            safe_markup(
+                f"Base URL: {sn['gateway_base_url']}  ·  Model: {sn['model']} "
+                f"(渠道 #{record.new_api_channel_id} · 验证: {sn['gateway_test_cmd']})"
+            ),
+        )
+    grid.add_row("3. 用完停机停表", safe_markup(f"{sn['sleep_cmd']}  (立即停止 GPU 计费，镜像保留)"))
+    lines.append(grid)
+
+    lines.append(Text("\n4. curl 直连调用样例（动态读取 Keychain，不暴露明文密钥）：", style="bold cyan"))
+    lines.append(Syntax(sn["curl_multiline"], "bash", word_wrap=True))
+
+    return Panel(
+        Group(*lines),
+        title=safe_markup(f"🚀 快速调用与测试样例 · {record.name}"),
+        border_style="cyan",
+        expand=False,
+    )
+
+
 def render_test_result(
     res: TestResult,
     *,
     auth_mode: AuthMode | None = None,
-) -> Panel:
+    record: ServiceRecord | None = None,
+    gateway_url: str = "",
+) -> RenderableType:
     """Render end-to-end health, 401 auth guard, models, and chat latency summary card."""
     grid = Table.grid(padding=(0, 2))
     grid.add_column("检查项", style="bold cyan", no_wrap=True)
@@ -766,12 +881,15 @@ def render_test_result(
         and not res.error
     )
     raw_title = f"{'✅' if all_ok else '❌'} 端到端验证报告 · {res.name}"
-    return Panel(
+    panel = Panel(
         grid,
         title=safe_markup(raw_title),
         border_style="green" if all_ok else "red",
         expand=False,
     )
+    if all_ok and record is not None and (res.url or record.url):
+        return Group(panel, render_usage_examples(record, url=res.url, gateway_url=gateway_url))
+    return panel
 
 
 def render_build_result(res: BuildResult) -> RenderableType:
@@ -827,7 +945,7 @@ def render_build_result(res: BuildResult) -> RenderableType:
     return panel
 
 
-def render_deploy_result(res: DeployResult) -> RenderableType:
+def render_deploy_result(res: DeployResult, *, gateway_url: str = "") -> RenderableType:
     """Render deploy completion summary (or dry-run YAML)."""
     rec = res.record
     grid = Table.grid(padding=(0, 2))
@@ -869,6 +987,9 @@ def render_deploy_result(res: DeployResult) -> RenderableType:
         )
         return Group(panel, yaml_panel)
 
+    if res.deployed and rec.url:
+        return Group(panel, render_usage_examples(rec, gateway_url=gateway_url))
+
     return panel
 
 
@@ -903,7 +1024,12 @@ def render_adopt_result(
     )
 
 
-def render_wake_result(res: WakeResult) -> Panel:
+def render_wake_result(
+    res: WakeResult,
+    *,
+    record: ServiceRecord | None = None,
+    gateway_url: str = "",
+) -> RenderableType:
     """Render wake completion summary card."""
     grid = Table.grid(padding=(0, 2))
     grid.add_column("项", style="bold cyan", no_wrap=True)
@@ -923,12 +1049,15 @@ def render_wake_result(res: WakeResult) -> Panel:
         grid.add_row("⚠ 提示", Text(redact_text(w), style="yellow"))
 
     raw_title = f"{'⚡ 服务已就绪' if res.ready else '❌ 服务唤醒超时'} · {res.name}"
-    return Panel(
+    panel = Panel(
         grid,
         title=safe_markup(raw_title),
         border_style="green" if res.ready else "red",
         expand=False,
     )
+    if res.ready and record is not None and (res.url or record.url):
+        return Group(panel, render_usage_examples(record, url=res.url, gateway_url=gateway_url))
+    return panel
 
 
 def render_sleep_result(res: SleepResult) -> Panel:

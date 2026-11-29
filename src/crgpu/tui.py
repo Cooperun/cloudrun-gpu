@@ -65,7 +65,7 @@ from crgpu.hf_catalog import (
     format_count,
 )
 from crgpu.perf import PerformancePrediction, predict_performance
-from crgpu.ui import USD_TO_CNY, apply_sidecar_overhead, mask_secret_ref, redact_text
+from crgpu.ui import USD_TO_CNY, apply_sidecar_overhead, build_usage_snippets, mask_secret_ref, redact_text
 
 _CATALOG_FACTORY: Callable[[GlobalConfig], HuggingFaceCatalog] | None = None
 
@@ -875,7 +875,37 @@ class CrGpuApp(App[None]):
             f"  显存估算: [{vram_color}]{pred.vram_total_gib:.1f}/{pred.vram_capacity_gib:.0f} GiB [{_vram_bar(pred.vram_ratio)}] {pred.vram_ratio:.0%}[/{vram_color}]",
             f"  Zstd 冷启: ~{pred.cold_load_sec:.0f}s (自动唤醒 ~{pred.auto_wake_sec_low:.0f}–{pred.auto_wake_sec_high:.0f}s)",
         ]
+        if st.live_url or rec.url:
+            cfg = self.engine.load_config()
+            sn = build_usage_snippets(rec, url=st.live_url or rec.url, gateway_url=cfg.new_api_url)
+            lines.extend([
+                "",
+                "[bold]▸ 快速调用与测试样例[/bold]",
+                f"  CLI 测速: [cyan]{escape_markup(sn['test_cmd'])}[/cyan]",
+                f"  OpenAI : [dim]Base URL[/dim] {escape_markup(sn['base_url'])}  ·  [dim]Model[/dim] [bold]{escape_markup(sn['model'])}[/bold]",
+            ])
+            if sn["gateway_base_url"]:
+                lines.append(
+                    f"  本地网关: {escape_markup(sn['gateway_base_url'])} (渠道 #{rec.new_api_channel_id})"
+                )
+            lines.extend([
+                "  curl 样例 [dim](动态取 Keychain，无明文密钥)[/dim]:",
+                f"[dim]{escape_markup(sn['curl_multiline'])}[/dim]",
+                f"  停机停表: [yellow]{escape_markup(sn['sleep_cmd'])}[/yellow]",
+            ])
         self.query_one("#service-inspector", Static).update("\n".join(lines))
+
+    def _log_usage_examples(self, record: Any, *, url: str = "") -> None:
+        if record is None or not (url or getattr(record, "url", "")):
+            return
+        cfg = self.engine.load_config()
+        sn = build_usage_snippets(record, url=url, gateway_url=cfg.new_api_url)
+        self._log(f"[cyan]▸ 测试命令:[/cyan] {escape_markup(sn['test_cmd'])}")
+        gw_part = f"  ·  本地网关: {escape_markup(sn['gateway_base_url'])}" if sn["gateway_base_url"] else ""
+        self._log(
+            f"[cyan]▸ OpenAI接入:[/cyan] Base URL={escape_markup(sn['base_url'])}  Model={escape_markup(sn['model'])}{gw_part}"
+        )
+        self._log(f"[cyan]▸ curl样例:[/cyan] [dim]{escape_markup(sn['curl_oneline'])}[/dim]")
 
     @on(DataTable.RowHighlighted, "#services-table")
     def _on_service_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -926,6 +956,12 @@ class CrGpuApp(App[None]):
             res = self.engine.wake(name, timeout_seconds=180, on_progress=lambda m: self.call_from_thread(self._log, f"[dim]▸ {escape_markup(m)}[/dim]"))
             msg = f"✓ {name} 已就绪 ({res.elapsed_seconds:.1f}s) -> {res.url}" if res.ready else f"⚠ {name} 未就绪 (HTTP {res.health_status_code})"
             self.call_from_thread(self._log, f"[green]{escape_markup(msg)}[/green]" if res.ready else f"[yellow]{escape_markup(msg)}[/yellow]")
+            if res.ready:
+                try:
+                    rec = self.engine.get_service(name)
+                    self.call_from_thread(self._log_usage_examples, rec, url=res.url)
+                except Exception:
+                    pass
         except Exception as exc:
             self.call_from_thread(self._log, f"[red]✗ 唤醒失败: {escape_markup(redact_text(str(exc)))}[/red]")
         self.call_from_thread(self._reload_services_table, refresh_live=False)
@@ -951,11 +987,19 @@ class CrGpuApp(App[None]):
         try:
             res = self.engine.test_service(name)
             tps = f"{res.tokens_per_sec:.1f} tok/s" if res.tokens_per_sec else "-"
-            status = "PASS" if (res.health_ok and res.chat_ok and not res.error) else f"FAIL ({res.error})"
+            ok = bool(res.health_ok and res.chat_ok and not res.error)
+            status = "PASS" if ok else f"FAIL ({res.error})"
+            preview = f" · 回复: {res.reply_preview[:60]}" if res.reply_preview else ""
             self.call_from_thread(
                 self._log,
-                f"[green]✓ test {escape_markup(name)}: {escape_markup(status)} · 延迟 {res.chat_latency_ms:.0f}ms · {tps}[/green]",
+                f"[green]✓ test {escape_markup(name)}: {escape_markup(status)} · 延迟 {res.chat_latency_ms:.0f}ms · {tps}{escape_markup(preview)}[/green]",
             )
+            if ok:
+                try:
+                    rec = self.engine.get_service(name)
+                    self.call_from_thread(self._log_usage_examples, rec, url=res.url)
+                except Exception:
+                    pass
         except Exception as exc:
             self.call_from_thread(self._log, f"[red]✗ 测试失败: {escape_markup(redact_text(str(exc)))}[/red]")
 
@@ -1799,6 +1843,7 @@ class CrGpuApp(App[None]):
             else:
                 total_s = int(time.monotonic() - started)
                 self.call_from_thread(self._log, f"[bold green]✓ 部署上线 ({total_s}s): {escape_markup(d_res.record.url)}[/bold green]")
+                self.call_from_thread(self._log_usage_examples, d_res.record)
                 self.call_from_thread(self.notify, f"部署成功: {deploy_req.name}", timeout=6)
         except Exception as exc:
             err = redact_text(str(exc))
