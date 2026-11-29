@@ -1,48 +1,42 @@
-# `cloudrun-gpu` (`crgpu`) Architecture & Frozen Specification
+# `cloudrun-gpu` (`crgpu`) Architecture Specification (v0.2)
 
-## Goal
-Package the verified GCP Cloud Run GPU deployment workflow into a clean, pure-CLI Python tool (`crgpu`) supporting:
-1. **Image or HuggingFace input**: Deploy an existing Artifact Registry / external Docker image in ~30s, or build a Zstd-compressed OCI image from HuggingFace GGUF (+ optional `mmproj`) via Cloud Build (`E2_HIGHCPU_8`) so Cloud Run Container Image Streaming achieves ~1 GB/s (~27s cold start).
-2. **GPU preset selection**: `l4-24g` (24 GB), `rtx6000-48g` (0.5x Blackwell, 48 GB), `rtx6000-96g` (1x Blackwell, 96 GB).
-3. **Hourly spend cap ("小时账单限制")**:
-   - **Static gate at deploy/config time**: Validates `max_instances * hourly_rate <= max_hourly_usd` (refuses with `BudgetExceededError` + cheaper preset recommendations if exceeded), disables GPU zonal redundancy by default (36% savings), enforces regional memory quota (`40 GiB` default in `us-central1`).
-   - **Active runtime budget watchdog (`crgpu guard`)**: Tracks live uptime since wake, computes accrued session USD, warns at `warn_ratio` (default 80%), and automatically executes `sleep` when accrued USD hits `max_hourly_usd` or uptime exceeds `auto_sleep_minutes`.
-4. **Fast wake & fast sleep**:
-   - `crgpu wake <name>`: If sleeping (service deleted), recreates Cloud Run service from retained AR Zstd image (~30s); otherwise warms `/health` until HTTP 200.
-   - `crgpu sleep <name>`: Deletes Cloud Run service within seconds to stop GPU/CPU/RAM billing immediately (avoiding the ~15-min idle tail), while keeping the Artifact Registry Zstd image, Keychain secret, and local service record intact.
-5. **Authentication (Zero plaintext secrets on disk or logs)**:
-   - `bearer` (default): Generates 32-byte URL-safe random token, stores in macOS Keychain (`keychain://resman/api/crgpu-<name>`), passes `LLAMA_API_KEY` / `VLLM_API_KEY` / `SGLANG_API_KEY`.
-   - `sidecar`: For runners without native API key auth (e.g., Ollama / custom), generates a Cloud Run multi-container YAML with a lightweight reverse-proxy sidecar enforcing `Authorization: Bearer <key>` on `/v1/*` while allowing `/health` for Cloud Run startup probes.
-   - `iam`: Enables Cloud Run native IAM auth (`invoker-iam-disabled: false`).
-6. **Ecosystem integration**: Auto-registers/updates/disables channels in `local-new-api` (`http://127.0.0.1:3000`) and syncs `resman collect newapi`.
+## Design Goals
+Provide a vendor-neutral, zero-plaintext-secret CLI & full-screen Textual TUI (`crgpu`) to manage serverless LLM/VLM deployments on Google Cloud Run GPU:
 
-## Verified GCP Pricing (`us-central1`, Instance-Based Billing)
+1. **Fast Zstd OCI Streaming Builds**: Package HuggingFace GGUF weights (plus optional multimodal `mmproj`) via Cloud Build (`E2_HIGHCPU_8`) into Zstd-compressed OCI images in regional Artifact Registry so Cloud Run Container Image Streaming mounts weights at ~1 GB/s (~5s for 4B, ~27s for 27B).
+2. **Pre-Flight Reliability Gates**:
+   - Exclude non-LLM diffusion/video repos, split-only repos, standalone draft/MTP/patch/imatrix auxiliary GGUFs, and custom-fork-only quants.
+   - Verify HuggingFace permissions (`401`/`403 GatedRepo`/`404`) and inspect leading 128 KB binary GGUF v2/v3 headers (`general.type`, `general.architecture`, `split.count`, `tensor_count >= block_count * 2`) before submitting Cloud Build.
+   - Discover live Cloud Run GPU & regional memory quotas via GCP Service Usage / Cloud Quotas v1 APIs and allow direct quota increase requests (`crgpu quota request`).
+3. **Hard Hourly Spend Caps & Fast Sleep/Wake**:
+   - Static pre-deploy cap enforcement (`max_instances * hourly_rate <= max_hourly_usd`), non-zonal default (~36% GPU cost savings), regional memory quota check, and VRAM OOM guard.
+   - Runtime watchdog (`crgpu guard` / `crgpu wake --watch`) with 80% warning and automatic `sleep` (service deletion to stop GPU billing immediately while retaining the AR Zstd image and Keychain secret).
+4. **Zero-Plaintext Authentication**:
+   - `bearer` (default): 32-byte URL-safe key stored in OS Keychain (`keychain://crgpu/api/crgpu-<name>`), passed via runner env (`LLAMA_API_KEY` / `VLLM_API_KEY` / `SGLANG_API_KEY`).
+   - `sidecar`: Automatic multi-container Bearer auth proxy sidecar for runners without native API keys (`ollama`, `custom`).
+   - `iam`: Native Cloud Run IAM authentication (`invoker-iam-disabled: false`).
+   - HuggingFace gated tokens stored in OS Keychain and synced to GCP Secret Manager via stdin (`--data-file=-`).
+5. **Vendor-Neutral Extensibility**:
+   - Lifecycle hooks (`post_deploy_hook`, `post_wake_hook`, `post_sleep_hook`) executed safely via `shlex.split` without `shell=True`, receiving only non-sensitive `CRGPU_*` metadata environment variables.
+   - Optional OpenAI gateway adapter (`gateway_type = "new-api"`) disabled by default.
+
+## Verified GCP Pricing Reference (`us-central1`, Instance-Based Billing)
 - vCPU: `$0.000018 / vCPU-sec` (`$0.0648 / vCPU-hr`)
 - Memory: `$0.000002 / GiB-sec` (`$0.0072 / GiB-hr`)
-- `l4-24g` (`1 x nvidia-l4`, 4 vCPU, 16 GiB):
-  - Non-zonal GPU: `$0.0001867 / sec` (`$0.6721 / hr`) -> Total **`~$1.05 / hr`**
-  - Zonal-redundant GPU: `$0.0002333 / sec` (`$0.8399 / hr`)
-- `rtx6000-48g` (`0.5 x nvidia-rtx-pro-6000`, 10 vCPU, 40 GiB, BETA):
-  - Non-zonal GPU: `$0.00018261 / sec` (`$0.6574 / hr`) -> Total **`~$1.59 / hr`**
-  - Zonal-redundant GPU: `$0.000284565 / sec` (`$1.0244 / hr`)
-- `rtx6000-96g` (`1 x nvidia-rtx-pro-6000`, 20 vCPU, 80 GiB, BETA):
-  - Non-zonal GPU: `$0.00036522 / sec` (`$1.3148 / hr`) -> Total **`~$3.19 / hr`**
-  - Zonal-redundant GPU: `$0.00056913 / sec` (`$2.0489 / hr`)
+- `l4-24g` (`1x nvidia-l4`, 24 GB VRAM, 4 vCPU, 16 GiB RAM): `~$1.05/h` non-zonal · `~$1.22/h` zonal
+- `rtx6000-48g` (`0.5x nvidia-rtx-pro-6000`, 48 GB VRAM, 10 vCPU, 40 GiB RAM, BETA): `~$1.59/h` non-zonal · `~$1.96/h` zonal
+- `rtx6000-96g` (`1x nvidia-rtx-pro-6000`, 96 GB VRAM, 20 vCPU, 80 GiB RAM, BETA): `~$3.19/h` non-zonal · `~$3.92/h` zonal
 - Artifact Registry Storage: `$0.10 / GB / month` (first 0.5 GB free per billing account)
-- Cloud Build `E2_HIGHCPU_8`: `$0.0156 / minute`
+- Cloud Build (`E2_HIGHCPU_8`): `$0.0156 / minute`
 
-## Strict File Ownership (Hybrid Team)
-- **Frozen (Coordinator only)**: `pyproject.toml`, `.gitignore`, `SPEC.md`, `src/crgpu/__init__.py`, `src/crgpu/contracts.py`
-- **Track 1 (`codex`, core engine)**:
-  - `src/crgpu/models.py`
-  - `src/crgpu/pricing.py`
-  - `src/crgpu/auth.py`
-  - `src/crgpu/gcloud.py`
-  - `src/crgpu/integrations.py`
-  - `src/crgpu/engine.py`
-  - `tests/test_pricing_and_guard.py`, `tests/test_auth.py`, `tests/test_gcloud_builder.py`, `tests/test_integrations.py`, `tests/test_engine.py`
-- **Track 2 (`antigravity`, CLI & UX)**:
-  - `src/crgpu/ui.py`
-  - `src/crgpu/cli.py`
-  - `tests/test_cli.py`
-  - `README.md`
+## Module Layout
+- `src/crgpu/contracts.py`: Shared dataclasses, enums, exceptions, and engine protocol
+- `src/crgpu/models.py`: Local TOML config and atomic JSON state persistence (with secret-leak assertions)
+- `src/crgpu/pricing.py`: Hourly/storage pricing, budget cap enforcement, and guard evaluation
+- `src/crgpu/perf.py`: Bandwidth-calibrated VRAM, decode/prefill throughput, and cold-load predictor
+- `src/crgpu/auth.py`: macOS Keychain secret manager and secret redaction
+- `src/crgpu/hf_catalog.py`: Curated & live HuggingFace GGUF catalog, auxiliary/fork filters, and binary GGUF header parser
+- `src/crgpu/gcloud.py`: Cloud Build Zstd OCI builder, Cloud Run YAML renderer, Secret Manager sync, and revision log reader
+- `src/crgpu/integrations.py`: Safe lifecycle `HookRunner` and optional gateway/inventory adapters
+- `src/crgpu/engine.py`: Core orchestration engine, `doctor`, `bootstrap_gcp`, and Cloud Quotas v1 client
+- `src/crgpu/ui.py`, `src/crgpu/cli.py`, `src/crgpu/tui.py`, `src/crgpu/tui.tcss`: Rich CLI, Textual TUI, and zero-secret usage snippet renderers
